@@ -1,0 +1,133 @@
+/// Zero-allocation error taxonomy and Modbus Exception Codes for `modbus_wire`
+/// (Modbus Application Protocol Specification v1.1b3 + Modbus over Serial Line v1.02 +
+/// Modbus Messaging on TCP/IP Implementation Guide v1.0b).
+///
+/// Every variant is `@derive(Copy, Eq, Show)` so zero-allocation views and
+/// `@budget(max_heap_allocs: 0)` callers remain allocation-free even on error paths.
+namespace modbus_wire
+
+/// Official Modbus Application Protocol v1.1b3 Exception Codes (`0x01..=0x0B`).
+@derive(Copy, Eq, Hash, Show)
+pub enum ExceptionCode {
+    /// `0x01`: Function code received in the query is not an allowable action for the server.
+    IllegalFunction
+    /// `0x02`: Data address received in the query is not an allowable address for the server.
+    IllegalDataAddress
+    /// `0x03`: Value contained in the query data field is not an allowable value for the server.
+    IllegalDataValue
+    /// `0x04`: Unrecoverable error occurred while the server was attempting to perform the action.
+    ServerDeviceFailure
+    /// `0x05`: Server accepted the request and is processing it, requiring long duration.
+    Acknowledge
+    /// `0x06`: Server is engaged in processing a long-duration program command.
+    ServerDeviceBusy
+    /// `0x07`: Server cannot perform the program function received in the query.
+    NegativeAcknowledge
+    /// `0x08`: Server attempted to read record file, but detected a parity error in memory.
+    MemoryParityError
+    /// `0x09`: Reserved / legacy gateway path code (accepted by some legacy devices).
+    GatewayPathLegacy
+    /// `0x0A`: Gateway was unable to allocate an internal communication path.
+    GatewayPathUnavailable
+    /// `0x0B`: Failed to obtain a response from the target device behind a gateway.
+    GatewayTargetFailed
+}
+
+/// Convert `ExceptionCode` to its Modbus wire byte (`0x01..=0x0B`).
+@inline(always)
+pub fn ExceptionCode.to_u8(c: ExceptionCode) -> u8 {
+    match c {
+        .IllegalFunction => 0x01u8,
+        .IllegalDataAddress => 0x02u8,
+        .IllegalDataValue => 0x03u8,
+        .ServerDeviceFailure => 0x04u8,
+        .Acknowledge => 0x05u8,
+        .ServerDeviceBusy => 0x06u8,
+        .NegativeAcknowledge => 0x07u8,
+        .MemoryParityError => 0x08u8,
+        .GatewayPathLegacy => 0x09u8,
+        .GatewayPathUnavailable => 0x0Au8,
+        .GatewayTargetFailed => 0x0Bu8,
+    }
+}
+
+/// Decode a Modbus exception code wire byte (`0x01..=0x0B`).
+@inline(always)
+pub fn ExceptionCode.from_u8(raw: u8) -> ExceptionCode fails { ModbusError } {
+    match raw {
+        0x01u8 => .IllegalFunction,
+        0x02u8 => .IllegalDataAddress,
+        0x03u8 => .IllegalDataValue,
+        0x04u8 => .ServerDeviceFailure,
+        0x05u8 => .Acknowledge,
+        0x06u8 => .ServerDeviceBusy,
+        0x07u8 => .NegativeAcknowledge,
+        0x08u8 => .MemoryParityError,
+        0x09u8 => .GatewayPathLegacy,
+        0x0Au8 => .GatewayPathUnavailable,
+        0x0Bu8 => .GatewayTargetFailed,
+        _ => fail .InvalidExceptionCode { code: raw },
+    }
+}
+
+/// Human-readable Modbus v1.1b3 description of an `ExceptionCode`.
+pub fn ExceptionCode.name(c: ExceptionCode) -> str {
+    match c {
+        .IllegalFunction => "Illegal Function",
+        .IllegalDataAddress => "Illegal Data Address",
+        .IllegalDataValue => "Illegal Data Value",
+        .ServerDeviceFailure => "Server Device Failure",
+        .Acknowledge => "Acknowledge",
+        .ServerDeviceBusy => "Server Device Busy",
+        .NegativeAcknowledge => "Negative Acknowledge",
+        .MemoryParityError => "Memory Parity Error",
+        .GatewayPathLegacy => "Gateway Path (Legacy)",
+        .GatewayPathUnavailable => "Gateway Path Unavailable",
+        .GatewayTargetFailed => "Gateway Target Device Failed to Respond",
+    }
+}
+
+/// All recoverable wire, checksum, protocol, and context errors in `modbus_wire`.
+@derive(Copy, Eq, Show)
+pub enum ModbusError {
+    /// Input frame ended before the required bytes were available.
+    TruncatedFrame { pub needed: u64, pub actual: u64 }
+    /// Modbus TCP MBAP Protocol Identifier was non-zero (spec requires `0x0000`).
+    InvalidProtocolId { pub proto_id: u16 }
+    /// Modbus TCP MBAP Length field was outside valid bounds (`2..=254` for unit_id + PDU).
+    InvalidMbapLength { pub length: u16 }
+    /// Frame byte count did not match the declared MBAP / PDU length.
+    FrameLengthMismatch { pub declared: u64, pub actual: u64 }
+    /// Modbus RTU CRC-16/MODBUS mismatch (`expected` computed vs `actual` wire value).
+    CrcMismatch { pub expected: u16, pub actual: u16 }
+    /// Modbus ASCII LRC mismatch (`expected` computed vs `actual` wire value).
+    LrcMismatch { pub expected: u8, pub actual: u8 }
+    /// Modbus ASCII frame lacked leading `':'`, trailing `"\r\n"`, or even hex digit count.
+    InvalidAsciiFraming
+    /// Non-hexadecimal ASCII byte encountered while decoding a Modbus ASCII frame.
+    InvalidHexByte { pub byte: u8, pub offset: u64 }
+    /// ADU/PDU exceeded Modbus wire size limit (`253` PDU, `256` RTU, `260` TCP, `513` ASCII).
+    FrameTooLarge { pub size: u64, pub max: u64 }
+    /// Caller-provided output or scratch slice was too small.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Unsupported or unknown Modbus Function Code byte.
+    UnsupportedFunction { pub code: u8 }
+    /// Unknown Modbus Exception Code byte outside `0x01..=0x0B`.
+    InvalidExceptionCode { pub code: u8 }
+    /// Requested coil/register quantity was `0` or exceeded the Modbus specification limit.
+    InvalidQuantity { pub quantity: u16, pub max: u16 }
+    /// Declared PDU `byte_count` did not match the requested quantity or remaining PDU length.
+    InvalidByteCount { pub expected: u8, pub actual: u8 }
+    /// Single-coil write value was neither `0xFF00` (ON) nor `0x0000` (OFF).
+    InvalidCoilValue { pub raw: u16 }
+    /// Register/coil address range exceeded the backing `ModbusContext` / `ModbusStorageSmall` size.
+    InvalidAddress { pub address: u16, pub count: u16, pub capacity: u64 }
+    /// Response PDU did not match the expected unit ID.
+    UnitIdMismatch { pub expected: u8, pub actual: u8 }
+    /// Response TCP MBAP Transaction ID did not match the request.
+    TransactionIdMismatch { pub expected: u16, pub actual: u16 }
+    /// Response Function Code did not match the request Function Code.
+    FunctionMismatch { pub expected: u8, pub actual: u8 }
+    /// Server returned a Modbus Exception PDU (`0x80 | function_code`).
+    ExceptionResponse { pub function_code: u8, pub exception: ExceptionCode }
+}

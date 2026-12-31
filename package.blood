@@ -1,0 +1,13 @@
+/// Pure Blood zero-allocation binary wire codec and server context for industrial
+/// SCADA/PLC Modbus protocols: Modbus TCP (MBAP 7-byte header), Modbus RTU
+/// (256-entry LUT CRC-16/MODBUS `0xA001`), and Modbus ASCII (`:` uppercase hex +
+/// LRC + CRLF), covering all official Modbus Application Protocol v1.1b3 Function
+/// Codes (`FC01..FC06`, `FC0F`, `FC10`, `FC16`, `FC17`) and Exception Codes.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "modbus_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

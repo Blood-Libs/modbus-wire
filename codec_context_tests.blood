@@ -1,0 +1,767 @@
+/// Exhaustive codec and `ModbusStorageSmall` / `ModbusContext` tests covering all 10 official
+/// Function Codes (`FC01..FC06`, `FC0F`, `FC10`, `FC16`, `FC17`), Exception Codes (`0x01..0x0B`),
+/// all 3 transports (TCP, RTU, ASCII), bit-packing, register iterators, broadcast/unit filtering,
+/// and strict malformed-frame rejection.
+namespace modbus_wire
+
+test "function_code_and_exception_code_conversions" {
+    let fcs: [u8; 10] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x0Fu8, 0x10u8, 0x16u8, 0x17u8]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let fc: FunctionCode = FunctionCode.from_u8(fcs[i])?
+        assert fc.to_u8() == fcs[i]
+        assert fc.name().len() > 0u64
+        if i < 4u64 {
+            assert fc.is_read()
+            assert !fc.is_write()
+        } else {
+            assert !fc.is_read()
+            assert fc.is_write()
+        }
+        i += 1u64
+    }
+    let bad_fc: Result<FunctionCode, ModbusError> = try FunctionCode.from_u8(0x42u8)
+    assert bad_fc is .Err(.UnsupportedFunction { code: 0x42u8 })
+
+    let ec: u8 = 0x01u8
+    while ec <= 0x0Bu8 {
+        let parsed: ExceptionCode = ExceptionCode.from_u8(ec)?
+        assert parsed.to_u8() == ec
+        assert parsed.name().len() > 0u64
+        ec += 1u8
+    }
+    let bad_ec: Result<ExceptionCode, ModbusError> = try ExceptionCode.from_u8(0x00u8)
+    assert bad_ec is .Err(.InvalidExceptionCode { code: 0x00u8 })
+    let bad_ec2: Result<ExceptionCode, ModbusError> = try ExceptionCode.from_u8(0x0Cu8)
+    assert bad_ec2 is .Err(.InvalidExceptionCode { code: 0x0Cu8 })
+}
+
+test "coil_lsb_first_packing_and_iter_official_vectors" {
+    // rmodbus / modbustools vector: 13 coils packed into [0x0A, 0x11]
+    // 0x0A = 0b0000_1010 -> bits 0..7 = F, T, F, T, F, F, F, F
+    // 0x11 = 0b0001_0001 -> bits 8..12 = T, F, F, F, T
+    let packed: [u8; 2] = [0x0Au8, 0x11u8]
+    let expected: [bool; 13] = [
+        false, true, false, true, false, false, false, false,
+        true, false, false, false, true,
+    ]
+    let it: CoilIter = CoilIter.new(packed, 13u16)
+    assert it.remaining() == 13u16
+    let i: u64 = 0u64
+    while i < 13u64 {
+        assert it.get_at(i.to_u16()) == .Some(expected[i])
+        assert it.next() == .Some(expected[i])
+        i += 1u64
+    }
+    assert it.remaining() == 0u16
+    assert it.next() == .None
+    assert it.get_at(13u16) == .None
+
+    // Re-pack expected bools and confirm byte-for-byte match
+    let repacked: [u8; 2] = [0u8; 2]
+    let n: u64 = pack_coils_into_slice(expected, mut repacked)?
+    assert n == 2u64
+    assert std.bytes.eq(repacked, packed)
+
+    // 22-coil rmodbus vector: [0b1111_1011, 0b0100_1111, 0b0010_1000]
+    let coils22: [bool; 22] = [
+        true, true, false, true, true, true, true, true,
+        true, true, true, true, false, false, true, false,
+        false, false, false, true, false, true,
+    ]
+    let out3: [u8; 3] = [0u8; 3]
+    let n3: u64 = pack_coils_into_slice(coils22, mut out3)?
+    assert n3 == 3u64
+    assert out3[0u64] == 0xFBu8
+    assert out3[1u64] == 0x4Fu8
+    assert out3[2u64] == 0x28u8
+}
+
+test "register_iter_and_big_endian_packing" {
+    let regs: [u16; 4] = [0x0000u16, 0x0006u16, 0x1234u16, 0xFFFFu16]
+    let packed: [u8; 8] = [0u8; 8]
+    let n: u64 = pack_registers_into_slice(regs, mut packed)?
+    assert n == 8u64
+    assert std.bytes.eq(packed, [0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x12u8, 0x34u8, 0xFFu8, 0xFFu8])
+
+    let it: RegisterIter = RegisterIter.new(packed)
+    assert it.remaining() == 4u64
+    assert it.get_at(2u64) == .Some(0x1234u16)
+    assert it.next() == .Some(0x0000u16)
+    assert it.next() == .Some(0x0006u16)
+    assert it.next() == .Some(0x1234u16)
+    assert it.next() == .Some(0xFFFFu16)
+    assert it.next() == .None
+    assert it.get_at(4u64) == .None
+}
+
+test "rtu_official_modbustools_wire_parity" {
+    // Verify exact RTU wire bytes match modbustools.com & rmodbus 0.13.0 byte-for-byte.
+    let buf: [u8; 64] = [0u8; 64]
+
+    let n1: u64 = encode_rtu_request_into_slice(0x04u8, .ReadCoils { start_addr: 0x000Au16, quantity: 0x000Du16 }, mut buf)?
+    assert std.bytes.eq(buf[0u64..n1], [0x04u8, 0x01u8, 0x00u8, 0x0Au8, 0x00u8, 0x0Du8, 0xDDu8, 0x98u8])
+    let r1: RequestView = parse_rtu_request(buf[0u64..n1])?
+    assert r1.unit_id == 0x04u8 && r1.proto == .Rtu
+
+    let n3: u64 = encode_rtu_request_into_slice(0x01u8, .ReadHoldingRegisters { start_addr: 0u16, quantity: 2u16 }, mut buf)?
+    assert std.bytes.eq(buf[0u64..n3], [0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0xC4u8, 0x0Bu8])
+
+    let n5: u64 = encode_rtu_request_into_slice(0x11u8, .WriteSingleCoil { address: 0x00ACu16, value: true }, mut buf)?
+    assert std.bytes.eq(buf[0u64..n5], [0x11u8, 0x05u8, 0x00u8, 0xACu8, 0xFFu8, 0x00u8, 0x4Eu8, 0x8Bu8])
+
+    let n6: u64 = encode_rtu_request_into_slice(0x11u8, .WriteSingleRegister { address: 1u16, value: 3u16 }, mut buf)?
+    assert std.bytes.eq(buf[0u64..n6], [0x11u8, 0x06u8, 0x00u8, 0x01u8, 0x00u8, 0x03u8, 0x9Au8, 0x9Bu8])
+
+    let n10: u64 = encode_write_registers_request_into_slice(
+        .Rtu,
+        0u16,
+        0x11u8,
+        0x0001u16,
+        [0x000Au16, 0x0102u16],
+        mut buf,
+    )?
+    assert std.bytes.eq(buf[0u64..n10], [
+        0x11u8, 0x10u8, 0x00u8, 0x01u8, 0x00u8, 0x02u8, 0x04u8,
+        0x00u8, 0x0Au8, 0x01u8, 0x02u8, 0xC6u8, 0xF0u8,
+    ])
+}
+
+test "tcp_rtu_ascii_fc01_fc02_fc05_fc0f_coils_and_discretes_roundtrip" {
+    let protos: [ModbusProto; 3] = [.Tcp, .Rtu, .Ascii]
+    let pi: u64 = 0u64
+    while pi < 3u64 {
+        let proto: ModbusProto = protos[pi]
+        let store: ModbusStorageSmall = ModbusStorageSmall.new()
+        // Populate discrete inputs 10..20
+        store.set_discrete(10u16, true)?
+        store.set_discrete(12u16, true)?
+        store.set_discrete(19u16, true)?
+
+        let req_buf: [u8; 516] = [0u8; 516]
+        let resp_buf: [u8; 516] = [0u8; 516]
+        let scratch: [u8; 256] = [0u8; 256]
+
+        // 1) FC05 WriteSingleCoil addr=5 ON
+        let req_n: u64 = encode_request_into_slice(
+            proto,
+            0x0042u16,
+            1u8,
+            .WriteSingleCoil { address: 5u16, value: true },
+            mut req_buf,
+        )?
+        let resp_n: u64 = store.process_request_frame(proto, 1u8, req_buf[0u64..req_n], mut resp_buf)?
+        assert store.get_coil(5u16)? == true
+        let rv5: ResponseView = parse_response(proto, resp_buf[0u64..resp_n], mut scratch)?
+        verify_response_matches(proto, 0x0042u16, 1u8, .WriteSingleCoil, rv5)?
+        assert rv5.pdu is .WriteSingleCoil { address: 5u16, value: true }
+
+        // 2) FC0F WriteMultipleCoils addr=100, 11 coils
+        let coils11: [bool; 11] = [
+            true, true, true, false, true, true, false, true,
+            true, false, true,
+        ]
+        let req_f: u64 = encode_write_coils_request_into_slice(proto, 0x0043u16, 1u8, 100u16, coils11, mut req_buf)?
+        let resp_f: u64 = store.process_request_frame(proto, 1u8, req_buf[0u64..req_f], mut resp_buf)?
+        let rvf: ResponseView = parse_response(proto, resp_buf[0u64..resp_f], mut scratch)?
+        verify_response_matches(proto, 0x0043u16, 1u8, .WriteMultipleCoils, rvf)?
+        assert rvf.pdu is .WriteMultipleCoils { start_addr: 100u16, quantity: 11u16 }
+
+        // 3) FC01 ReadCoils addr=100, qty=11
+        {
+            let req_1: u64 = encode_request_into_slice(
+                proto,
+                0x0044u16,
+                1u8,
+                .ReadCoils { start_addr: 100u16, quantity: 11u16 },
+                mut req_buf,
+            )?
+            let resp_1: u64 = store.process_request_frame(proto, 1u8, req_buf[0u64..req_1], mut resp_buf)?
+            let rv1: ResponseView = parse_response(proto, resp_buf[0u64..resp_1], mut scratch)?
+            verify_response_matches(proto, 0x0044u16, 1u8, .ReadCoils, rv1)?
+            let ci: CoilIter = rv1.coils(11u16)
+            let k: u64 = 0u64
+            while k < 11u64 {
+                assert ci.next() == .Some(coils11[k])
+                k += 1u64
+            }
+        }
+
+        // 4) FC02 ReadDiscreteInputs addr=10, qty=10
+        {
+            let req_2: u64 = encode_request_into_slice(
+                proto,
+                0x0045u16,
+                1u8,
+                .ReadDiscreteInputs { start_addr: 10u16, quantity: 10u16 },
+                mut req_buf,
+            )?
+            let resp_2: u64 = store.process_request_frame(proto, 1u8, req_buf[0u64..req_2], mut resp_buf)?
+            let rv2: ResponseView = parse_response(proto, resp_buf[0u64..resp_2], mut scratch)?
+            verify_response_matches(proto, 0x0045u16, 1u8, .ReadDiscreteInputs, rv2)?
+            let di: CoilIter = rv2.coils(10u16)
+            assert di.get_at(0u16) == .Some(true)
+            assert di.get_at(1u16) == .Some(false)
+            assert di.get_at(2u16) == .Some(true)
+            assert di.get_at(9u16) == .Some(true)
+        }
+
+        pi += 1u64
+    }
+}
+
+test "tcp_rtu_ascii_fc03_fc04_fc06_fc10_registers_roundtrip" {
+    let protos: [ModbusProto; 3] = [.Tcp, .Rtu, .Ascii]
+    let pi: u64 = 0u64
+    while pi < 3u64 {
+        let proto: ModbusProto = protos[pi]
+        let ctx: ModbusContext = ModbusContext.small()
+        ctx.set_input(20u16, 0xABCDu16)?
+        ctx.set_input(21u16, 0x1234u16)?
+
+        let req_buf: [u8; 516] = [0u8; 516]
+        let resp_buf: [u8; 516] = [0u8; 516]
+        let scratch: [u8; 256] = [0u8; 256]
+
+        // FC06 WriteSingleRegister
+        let n6: u64 = encode_request_into_slice(
+            proto,
+            0x7755u16,
+            7u8,
+            .WriteSingleRegister { address: 50u16, value: 0xBEEFu16 },
+            mut req_buf,
+        )?
+        let rn6: u64 = ctx.process_request_frame(proto, 7u8, req_buf[0u64..n6], mut resp_buf)?
+        assert ctx.get_holding(50u16)? == 0xBEEFu16
+        let rv6: ResponseView = parse_response(proto, resp_buf[0u64..rn6], mut scratch)?
+        assert rv6.pdu is .WriteSingleRegister { address: 50u16, value: 0xBEEFu16 }
+
+        // FC10 WriteMultipleRegisters
+        let vals: [u16; 5] = [0x0001u16, 0x0203u16, 0x4567u16, 0x89ABu16, 0xCDEFu16]
+        let n10: u64 = encode_write_registers_request_into_slice(proto, 0x7756u16, 7u8, 51u16, vals, mut req_buf)?
+        let rn10: u64 = ctx.process_request_frame(proto, 7u8, req_buf[0u64..n10], mut resp_buf)?
+        let rv10: ResponseView = parse_response(proto, resp_buf[0u64..rn10], mut scratch)?
+        assert rv10.pdu is .WriteMultipleRegisters { start_addr: 51u16, quantity: 5u16 }
+
+        // FC03 ReadHoldingRegisters (addr=50, qty=6 -> includes FC06 + FC10 writes)
+        {
+            let n3: u64 = encode_request_into_slice(
+                proto,
+                0x7757u16,
+                7u8,
+                .ReadHoldingRegisters { start_addr: 50u16, quantity: 6u16 },
+                mut req_buf,
+            )?
+            let rn3: u64 = ctx.process_request_frame(proto, 7u8, req_buf[0u64..n3], mut resp_buf)?
+            let rv3: ResponseView = parse_response(proto, resp_buf[0u64..rn3], mut scratch)?
+            let ri: RegisterIter = rv3.registers()
+            assert ri.remaining() == 6u64
+            assert ri.next() == .Some(0xBEEFu16)
+            assert ri.next() == .Some(0x0001u16)
+            assert ri.next() == .Some(0x0203u16)
+            assert ri.next() == .Some(0x4567u16)
+            assert ri.next() == .Some(0x89ABu16)
+            assert ri.next() == .Some(0xCDEFu16)
+            assert ri.next() == .None
+        }
+
+        // FC04 ReadInputRegisters (addr=20, qty=2)
+        {
+            let n4: u64 = encode_request_into_slice(
+                proto,
+                0x7758u16,
+                7u8,
+                .ReadInputRegisters { start_addr: 20u16, quantity: 2u16 },
+                mut req_buf,
+            )?
+            let rn4: u64 = ctx.process_request_frame(proto, 7u8, req_buf[0u64..n4], mut resp_buf)?
+            let rv4: ResponseView = parse_response(proto, resp_buf[0u64..rn4], mut scratch)?
+            let ii: RegisterIter = rv4.registers()
+            assert ii.next() == .Some(0xABCDu16)
+            assert ii.next() == .Some(0x1234u16)
+        }
+
+        pi += 1u64
+    }
+}
+
+test "fc16_mask_write_register_spec_v11b3_vector" {
+    // Official Modbus Application Protocol v1.1b3 §6.16 worked example:
+    // Current = 0x0012, And_Mask = 0x00F2, Or_Mask = 0x0025 => Result = 0x0017
+    let store: ModbusStorageSmall = ModbusStorageSmall.new()
+    store.set_holding(4u16, 0x0012u16)?
+
+    let req_buf: [u8; 64] = [0u8; 64]
+    let resp_buf: [u8; 64] = [0u8; 64]
+    let n: u64 = encode_tcp_request_into_slice(
+        1u16,
+        1u8,
+        .MaskWriteRegister { address: 4u16, and_mask: 0x00F2u16, or_mask: 0x0025u16 },
+        mut req_buf,
+    )?
+    let req_v: RequestView = parse_tcp_request(req_buf[0u64..n])?
+    assert req_v.pdu is .MaskWriteRegister { address: 4u16, and_mask: 0x00F2u16, or_mask: 0x0025u16 }
+
+    let rn: u64 = store.process_request_frame(.Tcp, 1u8, req_buf[0u64..n], mut resp_buf)?
+    assert store.get_holding(4u16)? == 0x0017u16
+    let resp_v: ResponseView = parse_tcp_response(resp_buf[0u64..rn])?
+    assert resp_v.pdu is .MaskWriteRegister { address: 4u16, and_mask: 0x00F2u16, or_mask: 0x0025u16 }
+}
+
+test "fc17_read_write_multiple_registers_writes_before_reading" {
+    // Modbus v1.1b3 §6.17: write MUST occur BEFORE read (verified on overlapping range).
+    let store: ModbusStorageSmall = ModbusStorageSmall.new()
+    store.set_holding(10u16, 0xAAAAu16)?
+    store.set_holding(11u16, 0xBBBBu16)?
+    store.set_holding(12u16, 0xCCCCu16)?
+
+    let wbytes: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    let req_buf: [u8; 64] = [0u8; 64]
+    let resp_buf: [u8; 64] = [0u8; 64]
+    let n: u64 = encode_rtu_request_into_slice(
+        3u8,
+        .ReadWriteMultipleRegisters {
+            read_start: 10u16,
+            read_qty: 3u16,
+            write_start: 10u16,
+            write_qty: 2u16,
+            write_data: wbytes,
+        },
+        mut req_buf,
+    )?
+    let rv_req: RequestView = parse_rtu_request(req_buf[0u64..n])?
+    let w_it: RegisterIter = rv_req.pdu.registers()
+    assert w_it.next() == .Some(0x1122u16)
+    assert w_it.next() == .Some(0x3344u16)
+
+    let rn: u64 = store.process_request_frame(.Rtu, 3u8, req_buf[0u64..n], mut resp_buf)?
+    let rv_resp: ResponseView = parse_rtu_response(resp_buf[0u64..rn])?
+    verify_response_matches(.Rtu, 0u16, 3u8, .ReadWriteMultipleRegisters, rv_resp)?
+    let r_it: RegisterIter = rv_resp.pdu.registers()
+    assert r_it.next() == .Some(0x1122u16)
+    assert r_it.next() == .Some(0x3344u16)
+    assert r_it.next() == .Some(0xCCCCu16)
+    assert r_it.next() == .None
+}
+
+test "exceptions_generated_for_illegal_function_address_and_value" {
+    let store: ModbusStorageSmall = ModbusStorageSmall.new()
+    let out: [u8; 64] = [0u8; 64]
+
+    // 1) IllegalFunction (0x01): unknown FC 0x42 over TCP
+    let bad_fc_tcp: [u8; 12] = [
+        0x00u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8,
+        0x01u8, 0x42u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+    ]
+    let n1: u64 = store.process_request_frame(.Tcp, 1u8, bad_fc_tcp, mut out)?
+    assert std.bytes.eq(out[0u64..n1], [0x00u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x01u8, 0xC2u8, 0x01u8])
+    let r1: ResponseView = parse_tcp_response(out[0u64..n1])?
+    assert r1.pdu is .Exception { function_code: 0x42u8, code: .IllegalFunction }
+
+    // 2) IllegalDataAddress (0x02): reading past 1000-slot storage over RTU
+    let req_oob: std.bytes.Bytes = encode_rtu_request(1u8, .ReadHoldingRegisters { start_addr: 995u16, quantity: 10u16 })?
+    let n2: u64 = store.process_request_frame(.Rtu, 1u8, req_oob.view_of(), mut out)?
+    let r2: ResponseView = parse_rtu_response(out[0u64..n2])?
+    assert r2.pdu is .Exception { function_code: 0x03u8, code: .IllegalDataAddress }
+    let vr2: Result<(), ModbusError> = try verify_response_matches(.Rtu, 0u16, 1u8, .ReadHoldingRegisters, r2)
+    assert vr2 is .Err(.ExceptionResponse { function_code: 0x03u8, exception: .IllegalDataAddress })
+
+    // 3) IllegalDataValue (0x03): FC05 with invalid coil value 0x1234 over TCP
+    let bad_coil_tcp: [u8; 12] = [
+        0x00u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x06u8,
+        0x01u8, 0x05u8, 0x00u8, 0x01u8, 0x12u8, 0x34u8,
+    ]
+    let n3: u64 = store.process_request_frame(.Tcp, 1u8, bad_coil_tcp, mut out)?
+    let r3: ResponseView = parse_tcp_response(out[0u64..n3])?
+    assert r3.pdu is .Exception { function_code: 0x05u8, code: .IllegalDataValue }
+
+    // 4) IllegalDataValue (0x03): FC03 quantity = 126 (> 125) over ASCII
+    let bad_qty_bin: [u8; 6] = [0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x7Eu8]
+    let bad_qty_ascii: [u8; 32] = [0u8; 32]
+    let an: u64 = encode_ascii_with_lrc_into_slice(bad_qty_bin, mut bad_qty_ascii)?
+    let n4: u64 = store.process_request_frame(.Ascii, 1u8, bad_qty_ascii[0u64..an], mut out)?
+    let scratch: [u8; 64] = [0u8; 64]
+    let r4: ResponseView = parse_ascii_response(out[0u64..n4], mut scratch)?
+    assert r4.pdu is .Exception { function_code: 0x03u8, code: .IllegalDataValue }
+}
+
+test "rejection_of_corrupted_crc_lrc_proto_id_and_limits" {
+    // 1) Corrupted RTU CRC-16 (flip 1 bit)
+    let rtu: std.bytes.Bytes = encode_rtu_request(1u8, .ReadHoldingRegisters { start_addr: 0u16, quantity: 2u16 })?
+    let bad_rtu: [u8; 8] = [0u8; 8]
+    let _ = std.slice.copy_bytes(mut bad_rtu, rtu.view_of())
+    bad_rtu[7u64] = bad_rtu[7u64] ^ 0x01u8
+    let er1: Result<RequestView, ModbusError> = try parse_rtu_request(bad_rtu)
+    assert er1 is .Err(.CrcMismatch { .. })
+
+    // 2) Corrupted ASCII LRC
+    let scratch: [u8; 64] = [0u8; 64]
+    let er2: Result<RequestView, ModbusError> = try parse_ascii_request(":010300000002FB\r\n", mut scratch)
+    assert er2 is .Err(.LrcMismatch { expected: 0xFAu8, actual: 0xFBu8 })
+
+    // 3) TCP proto_id != 0
+    let bad_tcp: [u8; 12] = [0x00u8, 0x01u8, 0x00u8, 0x02u8, 0x00u8, 0x06u8, 0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    let er3: Result<RequestView, ModbusError> = try parse_tcp_request(bad_tcp)
+    assert er3 is .Err(.InvalidProtocolId { proto_id: 2u16 })
+
+    // 4) Quantity == 0 and quantity > max rejected by PDU parser
+    let er_q0: Result<RequestPduView, ModbusError> = try parse_request_pdu([0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+    assert er_q0 is .Err(.InvalidQuantity { quantity: 0u16, max: 2000u16 })
+    let er_qmax: Result<RequestPduView, ModbusError> = try parse_request_pdu([0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x7Eu8])
+    assert er_qmax is .Err(.InvalidQuantity { quantity: 126u16, max: 125u16 })
+}
+
+test "broadcast_and_other_unit_id_behavior" {
+    let store: ModbusStorageSmall = ModbusStorageSmall.new()
+    let req_buf: [u8; 64] = [0u8; 64]
+    let out_buf: [u8; 64] = [0u8; 64]
+
+    // Broadcast write (unit_id = 0): modifies storage, returns 0 bytes (no reply)
+    let nw: u64 = encode_rtu_request_into_slice(0u8, .WriteSingleRegister { address: 7u16, value: 0x55AAu16 }, mut req_buf)?
+    let rw: u64 = store.process_request_frame(.Rtu, 1u8, req_buf[0u64..nw], mut out_buf)?
+    assert rw == 0u64
+    assert store.get_holding(7u16)? == 0x55AAu16
+
+    // Broadcast read (unit_id = 0): ignored, returns 0 bytes
+    let nr: u64 = encode_rtu_request_into_slice(0u8, .ReadHoldingRegisters { start_addr: 7u16, quantity: 1u16 }, mut req_buf)?
+    let rr: u64 = store.process_request_frame(.Rtu, 1u8, req_buf[0u64..nr], mut out_buf)?
+    assert rr == 0u64
+
+    // Different unit_id (unit_id = 99 when server is 1): ignored, does not modify storage
+    let no: u64 = encode_rtu_request_into_slice(99u8, .WriteSingleRegister { address: 7u16, value: 0x1111u16 }, mut req_buf)?
+    let ro: u64 = store.process_request_frame(.Rtu, 1u8, req_buf[0u64..no], mut out_buf)?
+    assert ro == 0u64
+    assert store.get_holding(7u16)? == 0x55AAu16
+}
+
+test "max_boundary_2000_coils_and_125_registers" {
+    // 2000 coils read response = 250 packed bytes (max valid Modbus FC01 response)
+    let ctx: ModbusContext = ModbusContext.new(2000u64, 2000u64, 200u64, 200u64)
+    ctx.set_coil(0u16, true)?
+    ctx.set_coil(1999u16, true)?
+    let i: u16 = 0u16
+    while i < 125u16 {
+        ctx.set_holding(i, 0x1000u16 + i)?
+        i += 1u16
+    }
+
+    let req: [u8; 32] = [0u8; 32]
+    let resp: [u8; 260] = [0u8; 260]
+
+    // FC01 read 2000 coils over TCP -> 7 MBAP + 2 + 250 = 259 bytes
+    let n1: u64 = encode_tcp_request_into_slice(1u16, 1u8, .ReadCoils { start_addr: 0u16, quantity: 2000u16 }, mut req)?
+    let r1: u64 = ctx.process_request_frame(.Tcp, 1u8, req[0u64..n1], mut resp)?
+    assert r1 == 259u64
+    let v1: ResponseView = parse_tcp_response(resp[0u64..r1])?
+    let ci: CoilIter = v1.pdu.coils(2000u16)
+    assert ci.get_at(0u16) == .Some(true)
+    assert ci.get_at(1u16) == .Some(false)
+    assert ci.get_at(1999u16) == .Some(true)
+
+    // FC03 read 125 registers over RTU -> 1 + 1 + 1 + 250 + 2 = 255 bytes
+    let n3: u64 = encode_rtu_request_into_slice(1u8, .ReadHoldingRegisters { start_addr: 0u16, quantity: 125u16 }, mut req)?
+    let r3: u64 = ctx.process_request_frame(.Rtu, 1u8, req[0u64..n3], mut resp)?
+    assert r3 == 255u64
+    let v3: ResponseView = parse_rtu_response(resp[0u64..r3])?
+    let ri: RegisterIter = v3.pdu.registers()
+    assert ri.remaining() == 125u64
+    assert ri.get_at(0u64) == .Some(0x1000u16)
+    assert ri.get_at(124u64) == .Some(0x107Cu16)
+}
+
+test "context_u32_helpers_and_owned_bytes_encoders" {
+    let ctx: ModbusContext = ModbusContext.small()
+    ctx.set_holdings_u32(10u16, 0xCAFE_BABEu32)?
+    assert ctx.get_holdings_u32(10u16)? == 0xCAFE_BABEu32
+    assert ctx.get_holding(10u16)? == 0xCAFEu16
+    assert ctx.get_holding(11u16)? == 0xBABEu16
+
+    ctx.set_inputs_u32(20u16, 0x0102_0304u32)?
+    assert ctx.get_inputs_u32(20u16)? == 0x0102_0304u32
+
+    // Owned Bytes encoders match slice encoders byte-for-byte across all 3 transports
+    let pdu: RequestPduView = .ReadHoldingRegisters { start_addr: 10u16, quantity: 2u16 }
+    let slice_buf: [u8; 64] = [0u8; 64]
+
+    let tcp_b: std.bytes.Bytes = encode_request(.Tcp, 0x0007u16, 1u8, pdu)?
+    let tcp_n: u64 = encode_tcp_request_into_slice(0x0007u16, 1u8, pdu, mut slice_buf)?
+    assert std.bytes.eq(tcp_b.view_of(), slice_buf[0u64..tcp_n])
+
+    let rtu_b: std.bytes.Bytes = encode_request(.Rtu, 0u16, 1u8, pdu)?
+    let rtu_n: u64 = encode_rtu_request_into_slice(1u8, pdu, mut slice_buf)?
+    assert std.bytes.eq(rtu_b.view_of(), slice_buf[0u64..rtu_n])
+
+    let asc_b: std.bytes.Bytes = encode_request(.Ascii, 0u16, 1u8, pdu)?
+    let asc_n: u64 = encode_ascii_request_into_slice(1u8, pdu, mut slice_buf)?
+    assert std.bytes.eq(asc_b.view_of(), slice_buf[0u64..asc_n])
+
+    let resp_pdu: ResponsePduView = .Exception { function_code: 0x03u8, code: .ServerDeviceBusy }
+    let rb_tcp: std.bytes.Bytes = encode_response(.Tcp, 0x0007u16, 1u8, resp_pdu)?
+    let rn_tcp: u64 = encode_tcp_response_into_slice(0x0007u16, 1u8, resp_pdu, mut slice_buf)?
+    assert std.bytes.eq(rb_tcp.view_of(), slice_buf[0u64..rn_tcp])
+
+    let rb_rtu: std.bytes.Bytes = encode_response(.Rtu, 0u16, 1u8, resp_pdu)?
+    let rn_rtu: u64 = encode_rtu_response_into_slice(1u8, resp_pdu, mut slice_buf)?
+    assert std.bytes.eq(rb_rtu.view_of(), slice_buf[0u64..rn_rtu])
+
+    let rb_asc: std.bytes.Bytes = encode_response(.Ascii, 0u16, 1u8, resp_pdu)?
+    let rn_asc: u64 = encode_ascii_response_into_slice(1u8, resp_pdu, mut slice_buf)?
+    assert std.bytes.eq(rb_asc.view_of(), slice_buf[0u64..rn_asc])
+}
+
+test "verify_response_matches_errors_on_mismatches" {
+    let buf: [u8; 32] = [0u8; 32]
+    let n: u64 = encode_tcp_response_into_slice(
+        0x1234u16,
+        5u8,
+        .WriteSingleRegister { address: 1u16, value: 9u16 },
+        mut buf,
+    )?
+    let rv: ResponseView = parse_tcp_response(buf[0u64..n])?
+
+    let e_tr: Result<(), ModbusError> = try verify_response_matches(.Tcp, 0x9999u16, 5u8, .WriteSingleRegister, rv)
+    assert e_tr is .Err(.TransactionIdMismatch { expected: 0x9999u16, actual: 0x1234u16 })
+
+    let e_u: Result<(), ModbusError> = try verify_response_matches(.Tcp, 0x1234u16, 6u8, .WriteSingleRegister, rv)
+    assert e_u is .Err(.UnitIdMismatch { expected: 6u8, actual: 5u8 })
+
+    let e_fc: Result<(), ModbusError> = try verify_response_matches(.Tcp, 0x1234u16, 5u8, .ReadHoldingRegisters, rv)
+    assert e_fc is .Err(.FunctionMismatch { expected: 0x03u8, actual: 0x06u8 })
+}
+
+test "all_exception_codes_0x01_through_0x0b_wire_roundtrip_all_protos" {
+    let protos: [ModbusProto; 3] = [.Tcp, .Rtu, .Ascii]
+    let pi: u64 = 0u64
+    while pi < 3u64 {
+        let proto: ModbusProto = protos[pi]
+        let code_b: u8 = 0x01u8
+        while code_b <= 0x0Bu8 {
+            let exc: ExceptionCode = ExceptionCode.from_u8(code_b)?
+            let buf: [u8; 64] = [0u8; 64]
+            let scratch: [u8; 64] = [0u8; 64]
+            let n: u64 = encode_response_into_slice(
+                proto,
+                0x3000u16 + code_b.to_u16(),
+                4u8,
+                .Exception { function_code: 0x03u8, code: exc },
+                mut buf,
+            )?
+            assert guess_response_frame_len(buf[0u64..n], proto)? == n
+            let rv: ResponseView = parse_response(proto, buf[0u64..n], mut scratch)?
+            assert rv.pdu is .Exception { function_code: 0x03u8, .. }
+            let vr: Result<(), ModbusError> = try verify_response_matches(
+                proto,
+                if proto == .Tcp { 0x3000u16 + code_b.to_u16() } else { 0u16 },
+                4u8,
+                .ReadHoldingRegisters,
+                rv,
+            )
+            assert vr is .Err(.ExceptionResponse { function_code: 0x03u8, .. })
+            code_b += 1u8
+        }
+        pi += 1u64
+    }
+}
+
+test "fc16_and_fc17_over_ascii_and_exception_paths" {
+    let store: ModbusStorageSmall = ModbusStorageSmall.new()
+    store.set_holding(100u16, 0x0F0Fu16)?
+    let req: [u8; 128] = [0u8; 128]
+    let resp: [u8; 128] = [0u8; 128]
+    let scratch: [u8; 128] = [0u8; 128]
+
+    // FC16 MaskWriteRegister over ASCII
+    {
+        let n: u64 = encode_ascii_request_into_slice(
+            2u8,
+            .MaskWriteRegister { address: 100u16, and_mask: 0x00FFu16, or_mask: 0xAA00u16 },
+            mut req,
+        )?
+        let rn: u64 = store.process_request_frame(.Ascii, 2u8, req[0u64..n], mut resp)?
+        assert store.get_holding(100u16)? == 0xAA0Fu16
+        let rv: ResponseView = parse_ascii_response(resp[0u64..rn], mut scratch)?
+        assert rv.pdu is .MaskWriteRegister { address: 100u16, and_mask: 0x00FFu16, or_mask: 0xAA00u16 }
+    }
+
+    // FC17 ReadWriteMultipleRegisters over ASCII
+    {
+        let wdata: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        let n: u64 = encode_ascii_request_into_slice(
+            2u8,
+            .ReadWriteMultipleRegisters {
+                read_start: 100u16,
+                read_qty: 2u16,
+                write_start: 100u16,
+                write_qty: 2u16,
+                write_data: wdata,
+            },
+            mut req,
+        )?
+        let rn: u64 = store.process_request_frame(.Ascii, 2u8, req[0u64..n], mut resp)?
+        let rv: ResponseView = parse_ascii_response(resp[0u64..rn], mut scratch)?
+        let ri: RegisterIter = rv.registers()
+        assert ri.next() == .Some(0xDEADu16)
+        assert ri.next() == .Some(0xBEEFu16)
+    }
+
+    // FC16 OOB address -> IllegalDataAddress
+    {
+        let n: u64 = encode_ascii_request_into_slice(
+            2u8,
+            .MaskWriteRegister { address: 1000u16, and_mask: 0u16, or_mask: 0u16 },
+            mut req,
+        )?
+        let rn: u64 = store.process_request_frame(.Ascii, 2u8, req[0u64..n], mut resp)?
+        let rv: ResponseView = parse_ascii_response(resp[0u64..rn], mut scratch)?
+        assert rv.pdu is .Exception { function_code: 0x16u8, code: .IllegalDataAddress }
+    }
+
+    // FC17 OOB write/read -> IllegalDataAddress
+    {
+        let wdata: [u8; 2] = [0x00u8, 0x01u8]
+        let n: u64 = encode_ascii_request_into_slice(
+            2u8,
+            .ReadWriteMultipleRegisters {
+                read_start: 999u16,
+                read_qty: 2u16,
+                write_start: 0u16,
+                write_qty: 1u16,
+                write_data: wdata,
+            },
+            mut req,
+        )?
+        let rn: u64 = store.process_request_frame(.Ascii, 2u8, req[0u64..n], mut resp)?
+        let rv: ResponseView = parse_ascii_response(resp[0u64..rn], mut scratch)?
+        assert rv.pdu is .Exception { function_code: 0x17u8, code: .IllegalDataAddress }
+    }
+}
+
+test "fc0f_fc10_byte_count_and_quantity_validation" {
+    // FC0F mismatched byte_count (9 coils requires 2 bytes, passing 1 fails)
+    let bad_fc0f: [u8; 7] = [0x0Fu8, 0x00u8, 0x00u8, 0x00u8, 0x09u8, 0x01u8, 0xFFu8]
+    let e1: Result<RequestPduView, ModbusError> = try parse_request_pdu(bad_fc0f)
+    assert e1 is .Err(.InvalidByteCount { expected: 2u8, actual: 1u8 })
+
+    // FC10 mismatched byte_count (2 regs requires 4 bytes, passing 2 fails)
+    let bad_fc10: [u8; 8] = [0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x02u8, 0x00u8, 0x01u8]
+    let e2: Result<RequestPduView, ModbusError> = try parse_request_pdu(bad_fc10)
+    assert e2 is .Err(.InvalidByteCount { expected: 4u8, actual: 2u8 })
+
+    // FC0F quantity > 1968 rejected
+    let big_fc0f: [u8; 7] = [0x0Fu8, 0x00u8, 0x00u8, 0x07u8, 0xB1u8, 0xF7u8, 0x00u8]
+    let e3: Result<RequestPduView, ModbusError> = try parse_request_pdu(big_fc0f)
+    assert e3 is .Err(.InvalidQuantity { quantity: 1969u16, max: 1968u16 })
+
+    // FC10 quantity > 123 rejected
+    let big_fc10: [u8; 7] = [0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x7Cu8, 0xF8u8, 0x00u8]
+    let e4: Result<RequestPduView, ModbusError> = try parse_request_pdu(big_fc10)
+    assert e4 is .Err(.InvalidQuantity { quantity: 124u16, max: 123u16 })
+
+    // Response PDU odd byte_count for FC03 rejected
+    let bad_resp: [u8; 5] = [0x03u8, 0x03u8, 0x00u8, 0x01u8, 0x02u8]
+    let e5: Result<ResponsePduView, ModbusError> = try parse_response_pdu(bad_resp)
+    assert e5 is .Err(.InvalidByteCount { expected: 2u8, actual: 3u8 })
+}
+
+test "storage_clear_all_and_oob_accessors" {
+    let s: ModbusStorageSmall = ModbusStorageSmall.new()
+    s.set_coil(999u16, true)?
+    s.set_discrete(999u16, true)?
+    s.set_holding(999u16, 0x1234u16)?
+    s.set_input(999u16, 0x5678u16)?
+    assert s.get_coil(999u16)? == true
+    assert s.get_discrete(999u16)? == true
+    assert s.get_holding(999u16)? == 0x1234u16
+    assert s.get_input(999u16)? == 0x5678u16
+
+    s.clear_all()
+    assert s.get_coil(999u16)? == false
+    assert s.get_discrete(999u16)? == false
+    assert s.get_holding(999u16)? == 0u16
+    assert s.get_input(999u16)? == 0u16
+
+    assert (try s.get_coil(1000u16)) is .Err(.InvalidAddress { address: 1000u16, .. })
+    assert (try s.set_coil(1000u16, true)) is .Err(.InvalidAddress { address: 1000u16, .. })
+    assert (try s.get_discrete(1000u16)) is .Err(.InvalidAddress { address: 1000u16, .. })
+    assert (try s.set_discrete(1000u16, true)) is .Err(.InvalidAddress { address: 1000u16, .. })
+    assert (try s.get_holding(1000u16)) is .Err(.InvalidAddress { address: 1000u16, .. })
+    assert (try s.set_holding(1000u16, 1u16)) is .Err(.InvalidAddress { address: 1000u16, .. })
+    assert (try s.get_input(1000u16)) is .Err(.InvalidAddress { address: 1000u16, .. })
+    assert (try s.set_input(1000u16, 1u16)) is .Err(.InvalidAddress { address: 1000u16, .. })
+}
+
+test "context_custom_sizes_and_oob_u32" {
+    let ctx: ModbusContext = ModbusContext.new(8u64, 4u64, 3u64, 3u64)
+    ctx.set_holdings_u32(1u16, 0x1122_3344u32)?
+    assert ctx.get_holdings_u32(1u16)? == 0x1122_3344u32
+    assert (try ctx.get_holdings_u32(2u16)) is .Err(.InvalidAddress { address: 2u16, count: 2u16, capacity: 3u64 })
+    assert (try ctx.set_holdings_u32(2u16, 0u32)) is .Err(.InvalidAddress { address: 2u16, count: 2u16, capacity: 3u64 })
+    assert (try ctx.get_inputs_u32(2u16)) is .Err(.InvalidAddress { address: 2u16, count: 2u16, capacity: 3u64 })
+    assert (try ctx.set_inputs_u32(2u16, 0u32)) is .Err(.InvalidAddress { address: 2u16, count: 2u16, capacity: 3u64 })
+}
+
+test "tcp_trailing_bytes_and_truncated_frames_rejected" {
+    // Valid FC03 TCP request is 12 bytes; 13 bytes -> FrameLengthMismatch
+    let extra: [u8; 13] = [
+        0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8,
+        0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0xFFu8,
+    ]
+    assert (try parse_tcp_request(extra)) is .Err(.FrameLengthMismatch { declared: 12u64, actual: 13u64 })
+
+    // 11 bytes -> TruncatedFrame
+    assert (try parse_tcp_request(extra[0u64..11u64])) is .Err(.TruncatedFrame { needed: 12u64, actual: 11u64 })
+
+    // Server also rejects mismatched frame length
+    let store: ModbusStorageSmall = ModbusStorageSmall.new()
+    let out: [u8; 32] = [0u8; 32]
+    assert (try store.process_request_frame(.Tcp, 1u8, extra, mut out)) is .Err(.FrameLengthMismatch { .. })
+}
+
+test "output_buffer_too_small_errors_cleanly" {
+    let store: ModbusStorageSmall = ModbusStorageSmall.new()
+    let req: std.bytes.Bytes = encode_tcp_request(1u16, 1u8, .ReadHoldingRegisters { start_addr: 0u16, quantity: 10u16 })?
+    let tiny: [u8; 8] = [0u8; 8]
+    assert (try store.process_request_frame(.Tcp, 1u8, req.view_of(), mut tiny)) is .Err(.BufferTooSmall { .. })
+
+    let req_rtu: std.bytes.Bytes = encode_rtu_request(1u8, .ReadHoldingRegisters { start_addr: 0u16, quantity: 10u16 })?
+    assert (try store.process_request_frame(.Rtu, 1u8, req_rtu.view_of(), mut tiny)) is .Err(.BufferTooSmall { .. })
+
+    let req_asc: std.bytes.Bytes = encode_ascii_request(1u8, .ReadHoldingRegisters { start_addr: 0u16, quantity: 10u16 })?
+    assert (try store.process_request_frame(.Ascii, 1u8, req_asc.view_of(), mut tiny)) is .Err(.BufferTooSmall { .. })
+}
+
+test "fc05_single_coil_off_and_fc06_edge_values" {
+    let store: ModbusStorageSmall = ModbusStorageSmall.new()
+    store.set_coil(15u16, true)?
+    let req: [u8; 32] = [0u8; 32]
+    let resp: [u8; 32] = [0u8; 32]
+
+    let n: u64 = encode_rtu_request_into_slice(1u8, .WriteSingleCoil { address: 15u16, value: false }, mut req)?
+    let rn: u64 = store.process_request_frame(.Rtu, 1u8, req[0u64..n], mut resp)?
+    assert store.get_coil(15u16)? == false
+    let rv: ResponseView = parse_rtu_response(resp[0u64..rn])?
+    assert rv.pdu is .WriteSingleCoil { address: 15u16, value: false }
+
+    // FC06 edge values 0x0000 and 0xFFFF
+    let n2: u64 = encode_rtu_request_into_slice(1u8, .WriteSingleRegister { address: 0u16, value: 0xFFFFu16 }, mut req)?
+    let _ = store.process_request_frame(.Rtu, 1u8, req[0u64..n2], mut resp)?
+    assert store.get_holding(0u16)? == 0xFFFFu16
+    let n3: u64 = encode_rtu_request_into_slice(1u8, .WriteSingleRegister { address: 0u16, value: 0x0000u16 }, mut req)?
+    let _ = store.process_request_frame(.Rtu, 1u8, req[0u64..n3], mut resp)?
+    assert store.get_holding(0u16)? == 0x0000u16
+}
+
+test "unit_id_255_answered_like_rmodbus_013" {
+    // Matches rmodbus 0.13.0 change: broadcast defaults to [0] only; unit 255 is answered normally!
+    let store: ModbusStorageSmall = ModbusStorageSmall.new()
+    store.set_holding(0u16, 0x4242u16)?
+    let req: [u8; 32] = [0u8; 32]
+    let resp: [u8; 32] = [0u8; 32]
+    let n: u64 = encode_tcp_request_into_slice(9u16, 255u8, .ReadHoldingRegisters { start_addr: 0u16, quantity: 1u16 }, mut req)?
+    let rn: u64 = store.process_request_frame(.Tcp, 255u8, req[0u64..n], mut resp)?
+    assert rn == 11u64
+    let rv: ResponseView = parse_tcp_response(resp[0u64..rn])?
+    assert rv.unit_id == 255u8
+    assert rv.registers().get_at(0u64) == .Some(0x4242u16)
+}
+

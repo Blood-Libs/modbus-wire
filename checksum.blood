@@ -1,0 +1,426 @@
+/// Checksums (CRC-16/MODBUS 256-entry LUT & LRC), Modbus ASCII hex framing, and
+/// streaming frame-length estimators (`guess_request_frame_len` / `guess_response_frame_len`)
+/// for Modbus TCP, RTU, and ASCII.
+///
+/// 100% pure Blood (`caps: []`, `0 unsafe`, zero heap allocations).
+namespace modbus_wire
+
+// ---------------------------------------------------------------------------
+// CRC-16/MODBUS (Reflected polynomial 0xA001, Init 0xFFFF, Little-Endian wire)
+// ---------------------------------------------------------------------------
+
+/// Standard 256-entry lookup table for CRC-16/MODBUS (reflected polynomial `0xA001`).
+priv const CRC16_MODBUS_TABLE: [u16; 256] = [
+    0x0000u16, 0xC0C1u16, 0xC181u16, 0x0140u16, 0xC301u16, 0x03C0u16, 0x0280u16, 0xC241u16,
+    0xC601u16, 0x06C0u16, 0x0780u16, 0xC741u16, 0x0500u16, 0xC5C1u16, 0xC481u16, 0x0440u16,
+    0xCC01u16, 0x0CC0u16, 0x0D80u16, 0xCD41u16, 0x0F00u16, 0xCFC1u16, 0xCE81u16, 0x0E40u16,
+    0x0A00u16, 0xCAC1u16, 0xCB81u16, 0x0B40u16, 0xC901u16, 0x09C0u16, 0x0880u16, 0xC841u16,
+    0xD801u16, 0x18C0u16, 0x1980u16, 0xD941u16, 0x1B00u16, 0xDBC1u16, 0xDA81u16, 0x1A40u16,
+    0x1E00u16, 0xDEC1u16, 0xDF81u16, 0x1F40u16, 0xDD01u16, 0x1DC0u16, 0x1C80u16, 0xDC41u16,
+    0x1400u16, 0xD4C1u16, 0xD581u16, 0x1540u16, 0xD701u16, 0x17C0u16, 0x1680u16, 0xD641u16,
+    0xD201u16, 0x12C0u16, 0x1380u16, 0xD341u16, 0x1100u16, 0xD1C1u16, 0xD081u16, 0x1040u16,
+    0xF001u16, 0x30C0u16, 0x3180u16, 0xF141u16, 0x3300u16, 0xF3C1u16, 0xF281u16, 0x3240u16,
+    0x3600u16, 0xF6C1u16, 0xF781u16, 0x3740u16, 0xF501u16, 0x35C0u16, 0x3480u16, 0xF441u16,
+    0x3C00u16, 0xFCC1u16, 0xFD81u16, 0x3D40u16, 0xFF01u16, 0x3FC0u16, 0x3E80u16, 0xFE41u16,
+    0xFA01u16, 0x3AC0u16, 0x3B80u16, 0xFB41u16, 0x3900u16, 0xF9C1u16, 0xF881u16, 0x3840u16,
+    0x2800u16, 0xE8C1u16, 0xE981u16, 0x2940u16, 0xEB01u16, 0x2BC0u16, 0x2A80u16, 0xEA41u16,
+    0xEE01u16, 0x2EC0u16, 0x2F80u16, 0xEF41u16, 0x2D00u16, 0xEDC1u16, 0xEC81u16, 0x2C40u16,
+    0xE401u16, 0x24C0u16, 0x2580u16, 0xE541u16, 0x2700u16, 0xE7C1u16, 0xE681u16, 0x2640u16,
+    0x2200u16, 0xE2C1u16, 0xE381u16, 0x2340u16, 0xE101u16, 0x21C0u16, 0x2080u16, 0xE041u16,
+    0xA001u16, 0x60C0u16, 0x6180u16, 0xA141u16, 0x6300u16, 0xA3C1u16, 0xA281u16, 0x6240u16,
+    0x6600u16, 0xA6C1u16, 0xA781u16, 0x6740u16, 0xA501u16, 0x65C0u16, 0x6480u16, 0xA441u16,
+    0x6C00u16, 0xACC1u16, 0xAD81u16, 0x6D40u16, 0xAF01u16, 0x6FC0u16, 0x6E80u16, 0xAE41u16,
+    0xAA01u16, 0x6AC0u16, 0x6B80u16, 0xAB41u16, 0x6900u16, 0xA9C1u16, 0xA881u16, 0x6840u16,
+    0x7800u16, 0xB8C1u16, 0xB981u16, 0x7940u16, 0xBB01u16, 0x7BC0u16, 0x7A80u16, 0xBA41u16,
+    0xBE01u16, 0x7EC0u16, 0x7F80u16, 0xBF41u16, 0x7D00u16, 0xBDC1u16, 0xBC81u16, 0x7C40u16,
+    0xB401u16, 0x74C0u16, 0x7580u16, 0xB541u16, 0x7700u16, 0xB7C1u16, 0xB681u16, 0x7640u16,
+    0x7200u16, 0xB2C1u16, 0xB381u16, 0x7340u16, 0xB101u16, 0x71C0u16, 0x7080u16, 0xB041u16,
+    0x5000u16, 0x90C1u16, 0x9181u16, 0x5140u16, 0x9301u16, 0x53C0u16, 0x5280u16, 0x9241u16,
+    0x9601u16, 0x56C0u16, 0x5780u16, 0x9741u16, 0x5500u16, 0x95C1u16, 0x9481u16, 0x5440u16,
+    0x9C01u16, 0x5CC0u16, 0x5D80u16, 0x9D41u16, 0x5F00u16, 0x9FC1u16, 0x9E81u16, 0x5E40u16,
+    0x5A00u16, 0x9AC1u16, 0x9B81u16, 0x5B40u16, 0x9901u16, 0x59C0u16, 0x5880u16, 0x9841u16,
+    0x8801u16, 0x48C0u16, 0x4980u16, 0x8941u16, 0x4B00u16, 0x8BC1u16, 0x8A81u16, 0x4A40u16,
+    0x4E00u16, 0x8EC1u16, 0x8F81u16, 0x4F40u16, 0x8D01u16, 0x4DC0u16, 0x4C80u16, 0x8C41u16,
+    0x4400u16, 0x84C1u16, 0x8581u16, 0x4540u16, 0x8701u16, 0x47C0u16, 0x4680u16, 0x8641u16,
+    0x8201u16, 0x42C0u16, 0x4380u16, 0x8341u16, 0x4100u16, 0x81C1u16, 0x8081u16, 0x4040u16,
+]
+
+/// Uppercase hexadecimal alphabet for Modbus ASCII encoding (Modbus Serial Line v1.02 §2.5.1).
+priv const HEX_UPPER: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+]
+
+/// Initial CRC-16/MODBUS register value (`0xFFFF`).
+@inline(always)
+pub fn crc16_modbus_init() -> u16 {
+    0xFFFFu16
+}
+
+/// Update a running CRC-16/MODBUS accumulator with `data` using the 256-entry LUT (zero-alloc).
+@inline
+@overflow(wrap)
+pub fn crc16_modbus_update(crc0: u16, data: [u8]) -> u16 {
+    let crc: u16 = crc0
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    if n >= 4u64 {
+        let end4: u64 = n - 4u64
+        while i <= end4 {
+            let idx0: u64 = ((crc ^ data[i].to_u16()) & 0x00FFu16).to_u64()
+            crc = (crc >> 8u16) ^ CRC16_MODBUS_TABLE[idx0]
+            let idx1: u64 = ((crc ^ data[i + 1u64].to_u16()) & 0x00FFu16).to_u64()
+            crc = (crc >> 8u16) ^ CRC16_MODBUS_TABLE[idx1]
+            let idx2: u64 = ((crc ^ data[i + 2u64].to_u16()) & 0x00FFu16).to_u64()
+            crc = (crc >> 8u16) ^ CRC16_MODBUS_TABLE[idx2]
+            let idx3: u64 = ((crc ^ data[i + 3u64].to_u16()) & 0x00FFu16).to_u64()
+            crc = (crc >> 8u16) ^ CRC16_MODBUS_TABLE[idx3]
+            i += 4u64
+        }
+    }
+    while i < n {
+        let idx: u64 = ((crc ^ data[i].to_u16()) & 0x00FFu16).to_u64()
+        crc = (crc >> 8u16) ^ CRC16_MODBUS_TABLE[idx]
+        i += 1u64
+    }
+    crc
+}
+
+/// Compute CRC-16/MODBUS (polynom `0xA001`, init `0xFFFF`) over `data`.
+/// On the Modbus RTU wire, emit the low byte first (`crc & 0xFF`), then the high byte (`crc >> 8`).
+@inline
+pub fn crc16_modbus(data: [u8]) -> u16 {
+    crc16_modbus_update(0xFFFFu16, data)
+}
+
+// ---------------------------------------------------------------------------
+// LRC (Longitudinal Redundancy Check) for Modbus ASCII
+// ---------------------------------------------------------------------------
+
+/// Compute Modbus ASCII Longitudinal Redundancy Check (LRC):
+/// two's complement of the 8-bit sum of all bytes (`(-sum) mod 256`).
+@inline
+@overflow(wrap)
+pub fn lrc_modbus(data: [u8]) -> u8 {
+    let sum: u8 = 0u8
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        sum = sum + data[i]
+        i += 1u64
+    }
+    0u8 - sum
+}
+
+// ---------------------------------------------------------------------------
+// Modbus ASCII Hex Framing (`:` + uppercase hex + `\r\n`)
+// ---------------------------------------------------------------------------
+
+/// Decode one strict uppercase Modbus ASCII hex digit (`'0'..'9'`, `'A'..'F'`).
+@inline(always)
+priv fn hex_nibble_strict(ch: u8, offset: u64) -> u8 fails { ModbusError } {
+    if ch >= 48u8 && ch <= 57u8 {
+        return ch - 48u8
+    }
+    if ch >= 65u8 && ch <= 70u8 {
+        return ch - 55u8
+    }
+    fail .InvalidHexByte { byte: ch, offset }
+}
+
+/// Encode binary Modbus ASCII payload (typically `[unit_id, pdu..., lrc]`) into wire ASCII
+/// (`':'` + 2 uppercase hex chars per byte + `"\r\n"`) directly inside `dst`.
+/// Returns the total number of wire bytes written (`binary.len() * 2 + 3`).
+@inline
+pub fn encode_ascii_wire_into_slice(binary: [u8], mut dst: [u8]) -> u64 fails { ModbusError } {
+    let n: u64 = binary.len()
+    let needed: u64 = n * 2u64 + 3u64
+    if needed > MAX_ADU_ASCII_LEN {
+        fail .FrameTooLarge { size: needed, max: MAX_ADU_ASCII_LEN }
+    }
+    if dst.len() < needed {
+        fail .BufferTooSmall { needed, available: dst.len() }
+    }
+    dst[0u64] = 58u8 // ':'
+    let i: u64 = 0u64
+    let out: u64 = 1u64
+    while i < n {
+        let b: u8 = binary[i]
+        dst[out] = HEX_UPPER[(b >> 4u8).to_u64()]
+        dst[out + 1u64] = HEX_UPPER[(b & 0x0Fu8).to_u64()]
+        i += 1u64
+        out += 2u64
+    }
+    dst[out] = 0x0Du8 // '\r'
+    dst[out + 1u64] = 0x0Au8 // '\n'
+    needed
+}
+
+/// Single-pass Modbus ASCII encoder: writes `':'`, uppercase hex of `body` (`[unit_id, pdu...]`),
+/// computes and appends the 2-char uppercase hex LRC, and terminates with `"\r\n"` directly in `dst`
+/// with zero intermediate buffer copies.
+@inline
+@overflow(wrap)
+pub fn encode_ascii_with_lrc_into_slice(body: [u8], mut dst: [u8]) -> u64 fails { ModbusError } {
+    let n: u64 = body.len()
+    let needed: u64 = n * 2u64 + 5u64
+    if needed > MAX_ADU_ASCII_LEN {
+        fail .FrameTooLarge { size: needed, max: MAX_ADU_ASCII_LEN }
+    }
+    if dst.len() < needed {
+        fail .BufferTooSmall { needed, available: dst.len() }
+    }
+    dst[0u64] = 58u8 // ':'
+    let sum: u8 = 0u8
+    let i: u64 = 0u64
+    let out: u64 = 1u64
+    while i < n {
+        let b: u8 = body[i]
+        sum = sum + b
+        dst[out] = HEX_UPPER[(b >> 4u8).to_u64()]
+        dst[out + 1u64] = HEX_UPPER[(b & 0x0Fu8).to_u64()]
+        i += 1u64
+        out += 2u64
+    }
+    let lrc: u8 = 0u8 - sum
+    dst[out] = HEX_UPPER[(lrc >> 4u8).to_u64()]
+    dst[out + 1u64] = HEX_UPPER[(lrc & 0x0Fu8).to_u64()]
+    dst[out + 2u64] = 0x0Du8 // '\r'
+    dst[out + 3u64] = 0x0Au8 // '\n'
+    needed
+}
+
+/// Decode a complete Modbus ASCII wire frame (`':'` + even uppercase hex + `"\r\n"`)
+/// into `dst` (containing `[unit_id, pdu..., lrc]`).
+/// Returns the number of decoded binary bytes written into `dst`.
+@inline
+pub fn decode_ascii_wire_into_slice(ascii: [u8], mut dst: [u8]) -> u64 fails { ModbusError } {
+    let n: u64 = ascii.len()
+    if n < 5u64 {
+        fail .TruncatedFrame { needed: 5u64, actual: n }
+    }
+    if ascii[0u64] != 58u8 || ascii[n - 2u64] != 0x0Du8 || ascii[n - 1u64] != 0x0Au8 {
+        fail .InvalidAsciiFraming
+    }
+    let hex_len: u64 = n - 3u64
+    if (hex_len & 1u64) != 0u64 {
+        fail .InvalidAsciiFraming
+    }
+    let bin_len: u64 = hex_len >> 1u64
+    if bin_len > MAX_ADU_ASCII_BIN_LEN {
+        fail .FrameTooLarge { size: n, max: MAX_ADU_ASCII_LEN }
+    }
+    if dst.len() < bin_len {
+        fail .BufferTooSmall { needed: bin_len, available: dst.len() }
+    }
+    let pos: u64 = 1u64
+    let out: u64 = 0u64
+    let end: u64 = n - 2u64
+    while pos < end {
+        let hi: u8 = hex_nibble_strict(ascii[pos], pos)?
+        let lo: u8 = hex_nibble_strict(ascii[pos + 1u64], pos + 1u64)?
+        dst[out] = (hi << 4u8) | lo
+        pos += 2u64
+        out += 1u64
+    }
+    bin_len
+}
+
+/// Decode an ASCII prefix (stopping at `\r`, `\n`, `\0`, or end of `buf`) into `dst`,
+/// used by `guess_request_frame_len` and `guess_response_frame_len`.
+@inline
+priv fn decode_ascii_prefix_into(buf: [u8], mut dst: [u8]) -> u64 fails { ModbusError } {
+    let n: u64 = buf.len()
+    if n == 0u64 {
+        fail .TruncatedFrame { needed: 1u64, actual: 0u64 }
+    }
+    let pos: u64 = if buf[0u64] == 58u8 { 1u64 } else { 0u64 }
+    let out: u64 = 0u64
+    let cap: u64 = dst.len()
+    while pos < n {
+        let ch: u8 = buf[pos]
+        if ch == 10u8 || ch == 13u8 || ch == 0u8 {
+            break
+        }
+        if out >= cap {
+            fail .BufferTooSmall { needed: out + 1u64, available: cap }
+        }
+        let hi: u8 = hex_nibble_strict(ch, pos)?
+        if pos + 1u64 >= n {
+            fail .TruncatedFrame { needed: pos + 2u64, actual: n }
+        }
+        let lo: u8 = hex_nibble_strict(buf[pos + 1u64], pos + 1u64)?
+        dst[out] = (hi << 4u8) | lo
+        pos += 2u64
+        out += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Frame Length Estimators (TCP, RTU, ASCII)
+// ---------------------------------------------------------------------------
+
+/// Estimate the total wire length of a Modbus request frame from its leading bytes.
+///
+/// Minimum leading bytes required:
+/// - **TCP**: `6` bytes (MBAP transaction ID + protocol ID `0x0000` + length).
+/// - **RTU**: `2` bytes for fixed-length requests (`FC01..06`, `FC16`), `7` bytes for
+///   `FC0F`/`FC10`, `11` bytes for `FC17` (`ReadWriteMultipleRegisters`).
+/// - **ASCII**: `5` chars (`:AAFF`) for fixed-length requests, `15` chars for `FC0F`/`FC10`,
+///   `23` chars for `FC17`.
+pub fn guess_request_frame_len(buf: [u8], proto: ModbusProto) -> u64 fails { ModbusError } {
+    match proto {
+        .Tcp => {
+            if buf.len() < 6u64 {
+                fail .TruncatedFrame { needed: 6u64, actual: buf.len() }
+            }
+            let proto_id: u16 = std.bytes.load_u16_be(buf, 2u64)
+            if proto_id != 0u16 {
+                fail .InvalidProtocolId { proto_id }
+            }
+            let mbap_len: u16 = std.bytes.load_u16_be(buf, 4u64)
+            if mbap_len < 2u16 || mbap_len > 254u16 {
+                fail .InvalidMbapLength { length: mbap_len }
+            }
+            return 6u64 + mbap_len.to_u64()
+        },
+        .Rtu => {
+            let n: u64 = buf.len()
+            if n < 2u64 {
+                fail .TruncatedFrame { needed: 2u64, actual: n }
+            }
+            let fc: u8 = buf[1u64]
+            let body_len: u64 = match fc {
+                0x01u8 | 0x02u8 | 0x03u8 | 0x04u8 | 0x05u8 | 0x06u8 => 6u64,
+                0x0Fu8 | 0x10u8 => {
+                    if n < 7u64 {
+                        fail .TruncatedFrame { needed: 7u64, actual: n }
+                    }
+                    7u64 + buf[6u64].to_u64()
+                },
+                0x16u8 => 8u64,
+                0x17u8 => {
+                    if n < 11u64 {
+                        fail .TruncatedFrame { needed: 11u64, actual: n }
+                    }
+                    11u64 + buf[10u64].to_u64()
+                },
+                _ => fail .UnsupportedFunction { code: fc },
+            }
+            let total: u64 = body_len + 2u64
+            if total > MAX_ADU_RTU_LEN {
+                fail .FrameTooLarge { size: total, max: MAX_ADU_RTU_LEN }
+            }
+            return total
+        },
+        .Ascii => {
+            let scratch: [u8; 16] = [0u8; 16]
+            let decoded: u64 = decode_ascii_prefix_into(buf, mut scratch)?
+            if decoded < 2u64 {
+                fail .TruncatedFrame { needed: 5u64, actual: buf.len() }
+            }
+            let fc: u8 = scratch[1u64]
+            let body_len: u64 = match fc {
+                0x01u8 | 0x02u8 | 0x03u8 | 0x04u8 | 0x05u8 | 0x06u8 => 6u64,
+                0x0Fu8 | 0x10u8 => {
+                    if decoded < 7u64 {
+                        fail .TruncatedFrame { needed: 15u64, actual: buf.len() }
+                    }
+                    7u64 + scratch[6u64].to_u64()
+                },
+                0x16u8 => 8u64,
+                0x17u8 => {
+                    if decoded < 11u64 {
+                        fail .TruncatedFrame { needed: 23u64, actual: buf.len() }
+                    }
+                    11u64 + scratch[10u64].to_u64()
+                },
+                _ => fail .UnsupportedFunction { code: fc },
+            }
+            let total: u64 = body_len * 2u64 + 5u64 // ':' + body*2 + lrc*2 + "\r\n"
+            if total > MAX_ADU_ASCII_LEN {
+                fail .FrameTooLarge { size: total, max: MAX_ADU_ASCII_LEN }
+            }
+            return total
+        },
+    }
+}
+
+/// Estimate the total wire length of a Modbus response frame from its leading bytes.
+///
+/// Minimum leading bytes required:
+/// - **TCP**: `6` bytes (MBAP header).
+/// - **RTU**: `2` bytes for exception responses (`fc >= 0x80`, always `5` bytes total),
+///   or `3` bytes for normal responses.
+/// - **ASCII**: `5` chars (`:AAFF`) for exception responses (always `11` chars total),
+///   or `7` chars (`:AAFFBB`) for normal responses.
+pub fn guess_response_frame_len(buf: [u8], proto: ModbusProto) -> u64 fails { ModbusError } {
+    match proto {
+        .Tcp => {
+            if buf.len() < 6u64 {
+                fail .TruncatedFrame { needed: 6u64, actual: buf.len() }
+            }
+            let proto_id: u16 = std.bytes.load_u16_be(buf, 2u64)
+            if proto_id != 0u16 {
+                fail .InvalidProtocolId { proto_id }
+            }
+            let mbap_len: u16 = std.bytes.load_u16_be(buf, 4u64)
+            if mbap_len < 2u16 || mbap_len > 254u16 {
+                fail .InvalidMbapLength { length: mbap_len }
+            }
+            return 6u64 + mbap_len.to_u64()
+        },
+        .Rtu => {
+            let n: u64 = buf.len()
+            if n < 2u64 {
+                fail .TruncatedFrame { needed: 2u64, actual: n }
+            }
+            let fc: u8 = buf[1u64]
+            let body_len: u64 = if fc >= 0x80u8 {
+                3u64
+            } else {
+                if n < 3u64 {
+                    fail .TruncatedFrame { needed: 3u64, actual: n }
+                }
+                match fc {
+                    0x01u8 | 0x02u8 | 0x03u8 | 0x04u8 | 0x17u8 => 3u64 + buf[2u64].to_u64(),
+                    0x05u8 | 0x06u8 | 0x0Fu8 | 0x10u8 => 6u64,
+                    0x16u8 => 8u64,
+                    _ => fail .UnsupportedFunction { code: fc },
+                }
+            }
+            let total: u64 = body_len + 2u64
+            if total > MAX_ADU_RTU_LEN {
+                fail .FrameTooLarge { size: total, max: MAX_ADU_RTU_LEN }
+            }
+            return total
+        },
+        .Ascii => {
+            let scratch: [u8; 8] = [0u8; 8]
+            let decoded: u64 = decode_ascii_prefix_into(buf, mut scratch)?
+            if decoded < 2u64 {
+                fail .TruncatedFrame { needed: 5u64, actual: buf.len() }
+            }
+            let fc: u8 = scratch[1u64]
+            let body_len: u64 = if fc >= 0x80u8 {
+                3u64
+            } else {
+                if decoded < 3u64 {
+                    fail .TruncatedFrame { needed: 7u64, actual: buf.len() }
+                }
+                match fc {
+                    0x01u8 | 0x02u8 | 0x03u8 | 0x04u8 | 0x17u8 => 3u64 + scratch[2u64].to_u64(),
+                    0x05u8 | 0x06u8 | 0x0Fu8 | 0x10u8 => 6u64,
+                    0x16u8 => 8u64,
+                    _ => fail .UnsupportedFunction { code: fc },
+                }
+            }
+            let total: u64 = body_len * 2u64 + 5u64
+            if total > MAX_ADU_ASCII_LEN {
+                fail .FrameTooLarge { size: total, max: MAX_ADU_ASCII_LEN }
+            }
+            return total
+        },
+    }
+}

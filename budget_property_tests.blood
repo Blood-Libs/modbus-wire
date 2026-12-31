@@ -1,0 +1,398 @@
+/// Zero-allocation (`@budget(max_heap_allocs: 0)`) proofs across TCP/RTU/ASCII frame codec
+/// and full `ModbusStorageSmall` / `ModbusContext` request processing, plus `std.Tape`
+/// property round-trip tests and 0-trap fuzzing over arbitrary bytes.
+namespace modbus_wire
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Budget Proofs (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_parse_and_encode_all_transports(
+    tcp_req: [u8],
+    rtu_req: [u8],
+    ascii_req: [u8],
+) -> u64 fails { ModbusError } {
+    let acc: u64 = 0u64
+
+    // Length estimators
+    acc = acc + guess_request_frame_len(tcp_req, .Tcp)?
+    acc = acc + guess_request_frame_len(rtu_req, .Rtu)?
+    acc = acc + guess_request_frame_len(ascii_req, .Ascii)?
+
+    // Parse TCP, RTU, ASCII (zero heap allocs)
+    let v_tcp: RequestView = parse_tcp_request(tcp_req)?
+    let v_rtu: RequestView = parse_rtu_request(rtu_req)?
+    let scratch: [u8; 256] = [0u8; 256]
+    let v_asc: RequestView = parse_ascii_request(ascii_req, mut scratch)?
+
+    // Iterate coils/registers zero-alloc
+    let ci: CoilIter = v_tcp.pdu.coils()
+    loop {
+        let .Some(b) = ci.next() else { break }
+        if b { acc = acc + 1u64 }
+    }
+    let ri: RegisterIter = v_rtu.pdu.registers()
+    loop {
+        let .Some(w) = ri.next() else { break }
+        acc = acc + w.to_u64()
+    }
+    let ai: RegisterIter = v_asc.pdu.registers()
+    loop {
+        let .Some(w) = ai.next() else { break }
+        acc = acc + w.to_u64()
+    }
+
+    // Re-encode all 3 into stack buffers and verify byte-for-byte identity
+    let out: [u8; 516] = [0u8; 516]
+    let n1: u64 = encode_tcp_request_into_slice(v_tcp.tr_id, v_tcp.unit_id, v_tcp.pdu, mut out)?
+    assert std.bytes.eq(out[0u64..n1], tcp_req)
+    let n2: u64 = encode_rtu_request_into_slice(v_rtu.unit_id, v_rtu.pdu, mut out)?
+    assert std.bytes.eq(out[0u64..n2], rtu_req)
+    let n3: u64 = encode_ascii_request_into_slice(v_asc.unit_id, v_asc.pdu, mut out)?
+    assert std.bytes.eq(out[0u64..n3], ascii_req)
+
+    acc + n1 + n2 + n3
+}
+
+test "zero_alloc_proof_parse_and_encode_tcp_rtu_ascii" {
+    let tcp_b: [u8; 64] = [0u8; 64]
+    let tcp_n: u64 = encode_write_coils_request_into_slice(
+        .Tcp,
+        0x1020u16,
+        1u8,
+        12u16,
+        [true, false, true, true, false, true, true, false, true],
+        mut tcp_b,
+    )?
+    let rtu_b: [u8; 64] = [0u8; 64]
+    let rtu_n: u64 = encode_write_registers_request_into_slice(
+        .Rtu,
+        0u16,
+        1u8,
+        20u16,
+        [0x1111u16, 0x2222u16, 0x3333u16],
+        mut rtu_b,
+    )?
+    let asc_b: [u8; 128] = [0u8; 128]
+    let asc_n: u64 = encode_write_registers_request_into_slice(
+        .Ascii,
+        0u16,
+        1u8,
+        30u16,
+        [0xAAAAu16, 0x5555u16],
+        mut asc_b,
+    )?
+
+    let sum: u64 = zero_alloc_parse_and_encode_all_transports(
+        tcp_b[0u64..tcp_n],
+        rtu_b[0u64..rtu_n],
+        asc_b[0u64..asc_n],
+    )?
+    assert sum > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_full_server_pipeline() -> u64 fails { ModbusError } {
+    // Even constructing ModbusStorageSmall + encoding requests + processing + parsing responses = 0 heap allocs!
+    let store: ModbusStorageSmall = ModbusStorageSmall.new()
+    store.set_discrete(5u16, true)?
+    store.set_input(10u16, 0xCAFEu16)?
+
+    let req: [u8; 516] = [0u8; 516]
+    let resp: [u8; 516] = [0u8; 516]
+    let scratch: [u8; 256] = [0u8; 256]
+    let total_bytes: u64 = 0u64
+
+    // TCP FC10 write + FC03 read
+    let n1: u64 = encode_write_registers_request_into_slice(.Tcp, 1u16, 1u8, 0u16, [0x1234u16, 0x5678u16], mut req)?
+    let r1: u64 = store.process_request_frame(.Tcp, 1u8, req[0u64..n1], mut resp)?
+    let _ = parse_tcp_response(resp[0u64..r1])?
+    total_bytes += r1
+
+    let n2: u64 = encode_tcp_request_into_slice(2u16, 1u8, .ReadHoldingRegisters { start_addr: 0u16, quantity: 2u16 }, mut req)?
+    let r2: u64 = store.process_request_frame(.Tcp, 1u8, req[0u64..n2], mut resp)?
+    let v2: ResponseView = parse_tcp_response(resp[0u64..r2])?
+    assert v2.pdu.registers().get_at(0u64) == .Some(0x1234u16)
+    assert v2.pdu.registers().get_at(1u64) == .Some(0x5678u16)
+    total_bytes += r2
+
+    // RTU FC0F write + FC01 read + FC16 mask write + FC17 read/write
+    let n3: u64 = encode_write_coils_request_into_slice(.Rtu, 0u16, 1u8, 8u16, [true, false, true, true], mut req)?
+    let r3: u64 = store.process_request_frame(.Rtu, 1u8, req[0u64..n3], mut resp)?
+    let _ = parse_rtu_response(resp[0u64..r3])?
+    total_bytes += r3
+
+    let n4: u64 = encode_rtu_request_into_slice(1u8, .ReadCoils { start_addr: 8u16, quantity: 4u16 }, mut req)?
+    let r4: u64 = store.process_request_frame(.Rtu, 1u8, req[0u64..n4], mut resp)?
+    let v4: ResponseView = parse_rtu_response(resp[0u64..r4])?
+    assert v4.pdu.coils(4u16).get_at(0u16) == .Some(true)
+    assert v4.pdu.coils(4u16).get_at(1u16) == .Some(false)
+    total_bytes += r4
+
+    let n5: u64 = encode_rtu_request_into_slice(1u8, .MaskWriteRegister { address: 0u16, and_mask: 0xFF00u16, or_mask: 0x00AAu16 }, mut req)?
+    let r5: u64 = store.process_request_frame(.Rtu, 1u8, req[0u64..n5], mut resp)?
+    let _ = parse_rtu_response(resp[0u64..r5])?
+    assert store.get_holding(0u16)? == 0x12AAu16
+    total_bytes += r5
+
+    // ASCII FC04 read input + Exception response (OOB address)
+    let n6: u64 = encode_ascii_request_into_slice(1u8, .ReadInputRegisters { start_addr: 10u16, quantity: 1u16 }, mut req)?
+    let r6: u64 = store.process_request_frame(.Ascii, 1u8, req[0u64..n6], mut resp)?
+    let v6: ResponseView = parse_ascii_response(resp[0u64..r6], mut scratch)?
+    assert v6.pdu.registers().get_at(0u64) == .Some(0xCAFEu16)
+    total_bytes += r6
+
+    let n7: u64 = encode_ascii_request_into_slice(1u8, .ReadHoldingRegisters { start_addr: 999u16, quantity: 5u16 }, mut req)?
+    let r7: u64 = store.process_request_frame(.Ascii, 1u8, req[0u64..n7], mut resp)?
+    let v7: ResponseView = parse_ascii_response(resp[0u64..r7], mut scratch)?
+    assert v7.pdu is .Exception { function_code: 0x03u8, code: .IllegalDataAddress }
+    total_bytes += r7
+
+    total_bytes
+}
+
+test "zero_alloc_proof_modbus_storage_small_full_pipeline" {
+    let bytes: u64 = zero_alloc_full_server_pipeline()?
+    assert bytes > 50u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_context_hot_path(mut ctx: ModbusContext, req: [u8], mut out: [u8]) -> u64 fails { ModbusError } {
+    ctx.process_request_frame(.Rtu, 1u8, req, mut out)?
+}
+
+test "zero_alloc_proof_modbus_context_hot_path" {
+    let ctx: ModbusContext = ModbusContext.small()
+    ctx.set_holding(42u16, 0x9876u16)?
+    let req: std.bytes.Bytes = encode_rtu_request(1u8, .ReadHoldingRegisters { start_addr: 42u16, quantity: 1u16 })?
+    let out: [u8; 64] = [0u8; 64]
+    let n: u64 = zero_alloc_context_hot_path(mut ctx, req.view_of(), mut out)?
+    let rv: ResponseView = parse_rtu_response(out[0u64..n])?
+    assert rv.pdu.registers().get_at(0u64) == .Some(0x9876u16)
+}
+
+// ---------------------------------------------------------------------------
+// Property Tests & Zero-Trap Fuzzing with `std.Tape`
+// ---------------------------------------------------------------------------
+
+priv fn tape_u8(mut t: std.Tape) -> u8 {
+    t.pick(256u64).to_u8()
+}
+
+priv fn tape_u16(mut t: std.Tape) -> u16 {
+    (tape_u8(mut t).to_u16() << 8u16) | tape_u8(mut t).to_u16()
+}
+
+priv fn tape_proto(mut t: std.Tape) -> ModbusProto {
+    let k: u64 = t.pick(3u64)
+    if k == 0u64 { return .Tcp }
+    if k == 1u64 { return .Rtu }
+    .Ascii
+}
+
+test "property_tape_request_roundtrip_all_protos_and_fcs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let proto: ModbusProto = tape_proto(mut t)
+    let tr_id: u16 = if proto == .Tcp { tape_u16(mut t) } else { 0u16 }
+    let unit_id: u8 = (1u64 + t.pick(247u64)).to_u8()
+    let kind: u64 = t.pick(10u64)
+
+    let wire: [u8; 516] = [0u8; 516]
+    let payload: [u8; 64] = [0u8; 64]
+    let scratch: [u8; 256] = [0u8; 256]
+
+    let pdu: RequestPduView = match kind {
+        0u64 => .ReadCoils { start_addr: tape_u16(mut t), quantity: (1u64 + t.pick(2000u64)).to_u16() },
+        1u64 => .ReadDiscreteInputs { start_addr: tape_u16(mut t), quantity: (1u64 + t.pick(2000u64)).to_u16() },
+        2u64 => .ReadHoldingRegisters { start_addr: tape_u16(mut t), quantity: (1u64 + t.pick(125u64)).to_u16() },
+        3u64 => .ReadInputRegisters { start_addr: tape_u16(mut t), quantity: (1u64 + t.pick(125u64)).to_u16() },
+        4u64 => .WriteSingleCoil { address: tape_u16(mut t), value: t.pick(2u64) == 1u64 },
+        5u64 => .WriteSingleRegister { address: tape_u16(mut t), value: tape_u16(mut t) },
+        6u64 => {
+            let qty: u16 = (1u64 + t.pick(128u64)).to_u16()
+            let bc: u64 = coil_byte_count(qty).to_u64()
+            let i: u64 = 0u64
+            while i < bc {
+                payload[i] = tape_u8(mut t)
+                i += 1u64
+            }
+            .WriteMultipleCoils { start_addr: tape_u16(mut t), quantity: qty, data: payload[0u64..bc] }
+        },
+        7u64 => {
+            let qty: u16 = (1u64 + t.pick(32u64)).to_u16()
+            let bc: u64 = (qty << 1u16).to_u64()
+            let i: u64 = 0u64
+            while i < bc {
+                payload[i] = tape_u8(mut t)
+                i += 1u64
+            }
+            .WriteMultipleRegisters { start_addr: tape_u16(mut t), quantity: qty, data: payload[0u64..bc] }
+        },
+        8u64 => .MaskWriteRegister {
+            address: tape_u16(mut t),
+            and_mask: tape_u16(mut t),
+            or_mask: tape_u16(mut t),
+        },
+        _ => {
+            let wqty: u16 = (1u64 + t.pick(16u64)).to_u16()
+            let bc: u64 = (wqty << 1u16).to_u64()
+            let i: u64 = 0u64
+            while i < bc {
+                payload[i] = tape_u8(mut t)
+                i += 1u64
+            }
+            .ReadWriteMultipleRegisters {
+                read_start: tape_u16(mut t),
+                read_qty: (1u64 + t.pick(125u64)).to_u16(),
+                write_start: tape_u16(mut t),
+                write_qty: wqty,
+                write_data: payload[0u64..bc],
+            }
+        },
+    }
+
+    let n: u64 = encode_request_into_slice(proto, tr_id, unit_id, pdu, mut wire)?
+    let guessed: u64 = guess_request_frame_len(wire[0u64..n], proto)?
+    assert guessed == n
+
+    let parsed: RequestView = parse_request(proto, wire[0u64..n], mut scratch)?
+    assert parsed.proto == proto
+    assert parsed.tr_id == tr_id
+    assert parsed.unit_id == unit_id
+    assert parsed.frame_len == n
+    assert parsed.pdu.function_code() == pdu.function_code()
+
+    // Re-encode parsed PDU must reproduce wire byte-for-byte!
+    let wire2: [u8; 516] = [0u8; 516]
+    let n2: u64 = encode_request_into_slice(proto, tr_id, unit_id, parsed.pdu, mut wire2)?
+    assert n2 == n
+    assert std.bytes.eq(wire[0u64..n], wire2[0u64..n2])
+}
+
+test "property_tape_server_write_then_read_coils_and_regs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let proto: ModbusProto = tape_proto(mut t)
+    let store: ModbusStorageSmall = ModbusStorageSmall.new()
+    let req: [u8; 516] = [0u8; 516]
+    let resp: [u8; 516] = [0u8; 516]
+    let scratch: [u8; 256] = [0u8; 256]
+
+    // Write random coils with FC0F, then read back with FC01
+    {
+        let c_start: u16 = t.pick(800u64).to_u16()
+        let c_qty: u16 = (1u64 + t.pick(64u64)).to_u16()
+        let coils_arr: [bool; 64] = [false; 64]
+        let i: u64 = 0u64
+        while i < c_qty.to_u64() {
+            coils_arr[i] = t.pick(2u64) == 1u64
+            i += 1u64
+        }
+        let nw: u64 = encode_write_coils_request_into_slice(
+            proto,
+            10u16,
+            1u8,
+            c_start,
+            coils_arr[0u64..c_qty.to_u64()],
+            mut req,
+        )?
+        let rw: u64 = store.process_request_frame(proto, 1u8, req[0u64..nw], mut resp)?
+        assert rw > 0u64
+        let nr: u64 = encode_request_into_slice(
+            proto,
+            11u16,
+            1u8,
+            .ReadCoils { start_addr: c_start, quantity: c_qty },
+            mut req,
+        )?
+        let rr: u64 = store.process_request_frame(proto, 1u8, req[0u64..nr], mut resp)?
+        let rv: ResponseView = parse_response(proto, resp[0u64..rr], mut scratch)?
+        let ci: CoilIter = rv.coils(c_qty)
+        i = 0u64
+        while i < c_qty.to_u64() {
+            assert ci.next() == .Some(coils_arr[i])
+            i += 1u64
+        }
+    }
+
+    // Write random holding registers with FC10, then read back with FC03
+    {
+        let r_start: u16 = t.pick(800u64).to_u16()
+        let r_qty: u16 = (1u64 + t.pick(32u64)).to_u16()
+        let regs_arr: [u16; 32] = [0u16; 32]
+        let i: u64 = 0u64
+        while i < r_qty.to_u64() {
+            regs_arr[i] = tape_u16(mut t)
+            i += 1u64
+        }
+        let mnw: u64 = encode_write_registers_request_into_slice(
+            proto,
+            12u16,
+            1u8,
+            r_start,
+            regs_arr[0u64..r_qty.to_u64()],
+            mut req,
+        )?
+        let mrw: u64 = store.process_request_frame(proto, 1u8, req[0u64..mnw], mut resp)?
+        assert mrw > 0u64
+        let mnr: u64 = encode_request_into_slice(
+            proto,
+            13u16,
+            1u8,
+            .ReadHoldingRegisters { start_addr: r_start, quantity: r_qty },
+            mut req,
+        )?
+        let mrr: u64 = store.process_request_frame(proto, 1u8, req[0u64..mnr], mut resp)?
+        let mrv: ResponseView = parse_response(proto, resp[0u64..mrr], mut scratch)?
+        let ri: RegisterIter = mrv.registers()
+        i = 0u64
+        while i < r_qty.to_u64() {
+            assert ri.next() == .Some(regs_arr[i])
+            i += 1u64
+        }
+    }
+}
+
+test "fuzz_tape_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(80u64)
+    let raw: [u8; 80] = [0u8; 80]
+    let i: u64 = 0u64
+    while i < n {
+        raw[i] = tape_u8(mut t)
+        i += 1u64
+    }
+    let data: [u8] = raw[0u64..n]
+    let scratch: [u8; 256] = [0u8; 256]
+    let out: [u8; 516] = [0u8; 516]
+    let store: ModbusStorageSmall = ModbusStorageSmall.new()
+
+    // None of these may trap on arbitrary byte slices.
+    let _ = try parse_tcp_request(data)
+    let _ = try parse_tcp_response(data)
+    let _ = try parse_rtu_request(data)
+    let _ = try parse_rtu_response(data)
+    let _ = try parse_ascii_request(data, mut scratch)
+    let _ = try parse_ascii_response(data, mut scratch)
+    let _ = try guess_request_frame_len(data, .Tcp)
+    let _ = try guess_request_frame_len(data, .Rtu)
+    let _ = try guess_request_frame_len(data, .Ascii)
+    let _ = try guess_response_frame_len(data, .Tcp)
+    let _ = try guess_response_frame_len(data, .Rtu)
+    let _ = try guess_response_frame_len(data, .Ascii)
+    let r_tcp: Result<u64, ModbusError> = try store.process_request_frame(.Tcp, 1u8, data, mut out)
+    let r_rtu: Result<u64, ModbusError> = try store.process_request_frame(.Rtu, 1u8, data, mut out)
+    let r_asc: Result<u64, ModbusError> = try store.process_request_frame(.Ascii, 1u8, data, mut out)
+    match r_tcp {
+        .Ok(w) => assert w <= out.len(),
+        .Err(_) => assert true,
+    }
+    match r_rtu {
+        .Ok(w) => assert w <= out.len(),
+        .Err(_) => assert true,
+    }
+    match r_asc {
+        .Ok(w) => assert w <= out.len(),
+        .Err(_) => assert true,
+    }
+}

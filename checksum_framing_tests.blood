@@ -1,0 +1,238 @@
+/// Unit tests for CRC-16/MODBUS, LRC, Modbus ASCII framing, MBAP header, and
+/// `guess_request_frame_len` / `guess_response_frame_len` across TCP, RTU, and ASCII.
+namespace modbus_wire
+
+test "crc16_modbus_check_value_123456789" {
+    // Standard CRC-16/MODBUS check value for ASCII "123456789" is 0x4B37.
+    let crc: u16 = crc16_modbus("123456789")
+    assert crc == 0x4B37u16
+
+    // Streaming update across chunks must match single-shot.
+    let c: u16 = crc16_modbus_init()
+    c = crc16_modbus_update(c, "1234")
+    c = crc16_modbus_update(c, "56")
+    c = crc16_modbus_update(c, "789")
+    assert c == 0x4B37u16
+}
+
+test "crc16_modbus_official_rtu_vectors" {
+    // Vectors verified against modbustools.com & rmodbus 0.13.0 test suite (wire LE bytes).
+    // FC01 req: [04 01 00 0A 00 0D] -> wire CRC [DD 98] => 0x98DD
+    assert crc16_modbus([0x04u8, 0x01u8, 0x00u8, 0x0Au8, 0x00u8, 0x0Du8]) == 0x98DDu16
+    // FC01 resp: [04 01 02 0A 11] -> wire CRC [B3 50] => 0x50B3
+    assert crc16_modbus([0x04u8, 0x01u8, 0x02u8, 0x0Au8, 0x11u8]) == 0x50B3u16
+    // FC02 req: [04 02 00 0A 00 0D] -> wire CRC [99 98] => 0x9899
+    assert crc16_modbus([0x04u8, 0x02u8, 0x00u8, 0x0Au8, 0x00u8, 0x0Du8]) == 0x9899u16
+    // FC03 req: [01 03 00 00 00 02] -> wire CRC [C4 0B] => 0x0BC4
+    assert crc16_modbus([0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8]) == 0x0BC4u16
+    // FC03 resp: [01 03 04 00 06 00 05] -> wire CRC [DA 31] => 0x31DA
+    assert crc16_modbus([0x01u8, 0x03u8, 0x04u8, 0x00u8, 0x06u8, 0x00u8, 0x05u8]) == 0x31DAu16
+    // FC04 req: [01 04 00 00 00 02] -> wire CRC [71 CB] => 0xCB71
+    assert crc16_modbus([0x01u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8]) == 0xCB71u16
+    // FC05 req: [11 05 00 AC FF 00] -> wire CRC [4E 8B] => 0x8B4E
+    assert crc16_modbus([0x11u8, 0x05u8, 0x00u8, 0xACu8, 0xFFu8, 0x00u8]) == 0x8B4Eu16
+    // FC06 req: [11 06 00 01 00 03] -> wire CRC [9A 9B] => 0x9B9A
+    assert crc16_modbus([0x11u8, 0x06u8, 0x00u8, 0x01u8, 0x00u8, 0x03u8]) == 0x9B9Au16
+    // FC10 req: [11 10 00 01 00 02 04 00 0A 01 02] -> wire CRC [C6 F0] => 0xF0C6
+    assert crc16_modbus([
+        0x11u8, 0x10u8, 0x00u8, 0x01u8, 0x00u8, 0x02u8, 0x04u8, 0x00u8, 0x0Au8, 0x01u8, 0x02u8,
+    ]) == 0xF0C6u16
+}
+
+test "lrc_modbus_official_vectors" {
+    // [01 03 00 00 00 02]: sum = 0x06, two's complement = 0xFA
+    assert lrc_modbus([0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8]) == 0xFAu8
+    // Modbus over Serial Line v1.02 §6.2.2 example: [F7 03 13 89 00 0A]
+    // sum = 0xF7 + 0x03 + 0x13 + 0x89 + 0x00 + 0x0A = 0x1A0 -> low byte 0xA0 -> -0xA0 = 0x60
+    assert lrc_modbus([0xF7u8, 0x03u8, 0x13u8, 0x89u8, 0x00u8, 0x0Au8]) == 0x60u8
+    // Empty input -> 0x00
+    assert lrc_modbus([]) == 0x00u8
+    // Verify LRC check property: sum(bytes + [lrc]) mod 256 == 0
+    let msg: [u8; 7] = [0xF7u8, 0x03u8, 0x13u8, 0x89u8, 0x00u8, 0x0Au8, 0x60u8]
+    assert lrc_modbus(msg) == 0x00u8
+}
+
+test "ascii_wire_roundtrip_and_strict_rejection" {
+    let body: [u8; 6] = [0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8]
+    let wire: [u8; 32] = [0u8; 32]
+    let n: u64 = encode_ascii_with_lrc_into_slice(body, mut wire)?
+    // ":010300000002FA\r\n" -> 17 bytes
+    assert n == 17u64
+    assert std.bytes.eq(wire[0u64..n], ":010300000002FA\r\n")
+
+    let decoded: [u8; 16] = [0u8; 16]
+    let dn: u64 = decode_ascii_wire_into_slice(wire[0u64..n], mut decoded)?
+    assert dn == 7u64
+    assert std.bytes.eq(decoded[0u64..6u64], body)
+    assert decoded[6u64] == 0xFAu8
+
+    // Reject lowercase hex (strict Modbus v1.02 / rmodbus parity)
+    let r_lower: Result<u64, ModbusError> = try decode_ascii_wire_into_slice(":010300000002fa\r\n", mut decoded)
+    assert r_lower is .Err(.InvalidHexByte { byte: 102u8, offset: 13u64 })
+
+    // Reject missing leading ':'
+    let r_colon: Result<u64, ModbusError> = try decode_ascii_wire_into_slice("010300000002FA\r\n", mut decoded)
+    assert r_colon is .Err(.InvalidAsciiFraming)
+
+    // Reject missing CRLF
+    let r_crlf: Result<u64, ModbusError> = try decode_ascii_wire_into_slice(":010300000002FA\n", mut decoded)
+    assert r_crlf is .Err(.InvalidAsciiFraming)
+
+    // Reject odd hex digit count
+    let r_odd: Result<u64, ModbusError> = try decode_ascii_wire_into_slice(":01030\r\n", mut decoded)
+    assert r_odd is .Err(.InvalidAsciiFraming)
+}
+
+test "mbap_header_decode_encode_and_validation" {
+    let hdr: MbapHeader = MbapHeader {
+        tr_id: 0x1234u16,
+        proto_id: 0u16,
+        length: 6u16,
+        unit_id: 17u8,
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    let n: u64 = hdr.encode_into_slice(mut buf)?
+    assert n == 7u64
+    assert std.bytes.eq(buf[0u64..7u64], [0x12u8, 0x34u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x11u8])
+
+    let dec: MbapHeader = MbapHeader.decode(buf[0u64..7u64])?
+    assert dec == hdr
+    assert dec.pdu_len() == 5u64
+    assert dec.total_frame_len() == 12u64
+
+    // Reject non-zero protocol ID
+    let bad_proto: [u8; 7] = [0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x06u8, 0x01u8]
+    let rp: Result<MbapHeader, ModbusError> = try MbapHeader.decode(bad_proto)
+    assert rp is .Err(.InvalidProtocolId { proto_id: 1u16 })
+
+    // Reject invalid MBAP lengths (0, 1, 255)
+    let bad_len0: [u8; 7] = [0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8]
+    let rl0: Result<MbapHeader, ModbusError> = try MbapHeader.decode(bad_len0)
+    assert rl0 is .Err(.InvalidMbapLength { length: 1u16 })
+
+    let bad_len_hi: [u8; 7] = [0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0x01u8]
+    let rlh: Result<MbapHeader, ModbusError> = try MbapHeader.decode(bad_len_hi)
+    assert rlh is .Err(.InvalidMbapLength { length: 255u16 })
+}
+
+test "guess_request_frame_len_all_protos_and_fcs" {
+    // TCP: 6 bytes suffice
+    assert guess_request_frame_len([0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8], .Tcp)? == 12u64
+    assert guess_request_frame_len([0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x0Bu8], .Tcp)? == 17u64
+
+    // RTU fixed requests (FC01..06 -> 8B, FC16 -> 10B)
+    assert guess_request_frame_len([0x01u8, 0x03u8], .Rtu)? == 8u64
+    assert guess_request_frame_len([0x01u8, 0x06u8], .Rtu)? == 8u64
+    assert guess_request_frame_len([0x01u8, 0x16u8], .Rtu)? == 10u64
+
+    // RTU write-multiple (FC0F / FC10: 7 + byte_count + 2 CRC)
+    assert guess_request_frame_len([0x11u8, 0x10u8, 0x00u8, 0x01u8, 0x00u8, 0x02u8, 0x04u8], .Rtu)? == 13u64
+    let rtu_short: Result<u64, ModbusError> = try guess_request_frame_len([0x11u8, 0x10u8, 0x00u8], .Rtu)
+    assert rtu_short is .Err(.TruncatedFrame { needed: 7u64, actual: 3u64 })
+
+    // RTU FC17 ReadWriteMultipleRegisters (11 + write_byte_count + 2 CRC)
+    assert guess_request_frame_len([
+        0x01u8, 0x17u8, 0x00u8, 0x03u8, 0x00u8, 0x06u8, 0x00u8, 0x0Eu8, 0x00u8, 0x03u8, 0x06u8,
+    ], .Rtu)? == 19u64
+
+    // ASCII requests (FC03 -> 6*2 + 5 = 17, FC10 with 4 bytes -> (7+4)*2 + 5 = 27)
+    assert guess_request_frame_len(":0103", .Ascii)? == 17u64
+    assert guess_request_frame_len(":11100001000204", .Ascii)? == 27u64
+    let ascii_short: Result<u64, ModbusError> = try guess_request_frame_len(":1110", .Ascii)
+    assert ascii_short is .Err(.TruncatedFrame { needed: 15u64, actual: 5u64 })
+}
+
+test "guess_response_frame_len_all_protos_including_exceptions" {
+    // TCP
+    assert guess_response_frame_len([0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8], .Tcp)? == 9u64
+    assert guess_response_frame_len([0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x07u8], .Tcp)? == 13u64
+
+    // RTU exception response needs only 2 bytes -> always 5 bytes total
+    assert guess_response_frame_len([0x01u8, 0x83u8], .Rtu)? == 5u64
+    // RTU read response needs 3 bytes -> (3 + byte_count) + 2
+    assert guess_response_frame_len([0x01u8, 0x03u8, 0x04u8], .Rtu)? == 9u64
+    assert guess_response_frame_len([0x01u8, 0x17u8, 0x0Cu8], .Rtu)? == 17u64
+    // RTU write echo response -> 6 + 2 = 8 bytes
+    assert guess_response_frame_len([0x01u8, 0x05u8, 0x00u8], .Rtu)? == 8u64
+    assert guess_response_frame_len([0x01u8, 0x10u8, 0x00u8], .Rtu)? == 8u64
+    assert guess_response_frame_len([0x01u8, 0x16u8, 0x00u8], .Rtu)? == 10u64
+
+    // ASCII exception response needs 5 chars (:0183) -> 3*2 + 5 = 11 chars
+    assert guess_response_frame_len(":0183", .Ascii)? == 11u64
+    // ASCII read response (:010304) -> (3 + 4)*2 + 5 = 19 chars
+    assert guess_response_frame_len(":010304", .Ascii)? == 19u64
+    // Truncated ASCII non-exception
+    let r_tr: Result<u64, ModbusError> = try guess_response_frame_len(":0103", .Ascii)
+    assert r_tr is .Err(.TruncatedFrame { needed: 7u64, actual: 5u64 })
+}
+
+test "guess_frame_len_rejects_invalid_proto_id_and_oversized_frames" {
+    let bad_tcp: [u8; 6] = [0x00u8, 0x01u8, 0x00u8, 0x07u8, 0x00u8, 0x06u8]
+    let e1: Result<u64, ModbusError> = try guess_request_frame_len(bad_tcp, .Tcp)
+    assert e1 is .Err(.InvalidProtocolId { proto_id: 7u16 })
+    let e2: Result<u64, ModbusError> = try guess_response_frame_len(bad_tcp, .Tcp)
+    assert e2 is .Err(.InvalidProtocolId { proto_id: 7u16 })
+
+    // RTU FC10 with byte_count = 250 -> 7 + 250 + 2 = 259 > MAX_ADU_RTU_LEN (256)
+    let big_rtu: [u8; 7] = [0x01u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x7Du8, 0xFAu8]
+    let e3: Result<u64, ModbusError> = try guess_request_frame_len(big_rtu, .Rtu)
+    assert e3 is .Err(.FrameTooLarge { size: 259u64, max: 256u64 })
+
+    // RTU response with byte_count = 254 -> 3 + 254 + 2 = 259 > 256
+    let big_resp: [u8; 3] = [0x01u8, 0x03u8, 0xFEu8]
+    let e4: Result<u64, ModbusError> = try guess_response_frame_len(big_resp, .Rtu)
+    assert e4 is .Err(.FrameTooLarge { size: 259u64, max: 256u64 })
+
+    // Unsupported function code
+    let bad_fc: Result<u64, ModbusError> = try guess_request_frame_len([0x01u8, 0x55u8], .Rtu)
+    assert bad_fc is .Err(.UnsupportedFunction { code: 0x55u8 })
+    let bad_rfc: Result<u64, ModbusError> = try guess_response_frame_len([0x01u8, 0x55u8, 0x00u8], .Rtu)
+    assert bad_rfc is .Err(.UnsupportedFunction { code: 0x55u8 })
+}
+
+test "crc16_modbus_long_unrolled_and_tail_lengths" {
+    // Exercise 0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17 byte lengths to hit all unrolled+tail paths.
+    let buf: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        buf[i] = ((i * 37u64 + 13u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let len: u64 = 0u64
+    while len <= 32u64 {
+        let fast: u16 = crc16_modbus(buf[0u64..len])
+        // Independent bit-by-bit reference check
+        let ref_crc: u16 = 0xFFFFu16
+        let j: u64 = 0u64
+        while j < len {
+            ref_crc = ref_crc ^ buf[j].to_u16()
+            let b: u64 = 0u64
+            while b < 8u64 {
+                if (ref_crc & 1u16) != 0u16 {
+                    ref_crc = (ref_crc >> 1u16) ^ 0xA001u16
+                } else {
+                    ref_crc = ref_crc >> 1u16
+                }
+                b += 1u64
+            }
+            j += 1u64
+        }
+        assert fast == ref_crc
+        len += 1u64
+    }
+}
+
+test "ascii_encode_buffer_too_small_and_frame_too_large" {
+    let tiny: [u8; 4] = [0u8; 4]
+    let e1: Result<u64, ModbusError> = try encode_ascii_wire_into_slice([1u8, 2u8, 3u8], mut tiny)
+    assert e1 is .Err(.BufferTooSmall { needed: 9u64, available: 4u64 })
+
+    let e2: Result<u64, ModbusError> = try encode_ascii_with_lrc_into_slice([1u8, 2u8, 3u8], mut tiny)
+    assert e2 is .Err(.BufferTooSmall { needed: 11u64, available: 4u64 })
+
+    let big: [u8; 256] = [0u8; 256]
+    let out: [u8; 520] = [0u8; 520]
+    let e3: Result<u64, ModbusError> = try encode_ascii_wire_into_slice(big, mut out)
+    assert e3 is .Err(.FrameTooLarge { size: 515u64, max: 513u64 })
+}
+

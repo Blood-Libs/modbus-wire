@@ -1,0 +1,1095 @@
+/// Modbus Application Protocol v1.1b3 protocol types, Function Codes, MBAP header,
+/// zero-allocation bit/register iterators (`CoilIter`, `RegisterIter`), and
+/// `RequestPduView` / `ResponsePduView` parsers and slice encoders.
+///
+/// 100% pure Blood (`caps: []`, `0 unsafe`, zero heap allocations).
+namespace modbus_wire
+
+// ---------------------------------------------------------------------------
+// Modbus Protocol Constants (Modbus Application Protocol v1.1b3)
+// ---------------------------------------------------------------------------
+
+/// Modbus TCP MBAP header size in bytes (2B tr_id + 2B proto_id + 2B length + 1B unit_id).
+pub const MBAP_HEADER_LEN: u64 = 7u64
+
+/// Fixed MBAP Protocol Identifier (`0x0000` = Modbus protocol).
+pub const MBAP_PROTOCOL_ID: u16 = 0u16
+
+/// Maximum Modbus Protocol Data Unit (PDU) size in bytes (1B FC + 252B data).
+pub const MAX_PDU_LEN: u64 = 253u64
+
+/// Maximum Modbus RTU Application Data Unit (ADU) size in bytes (1B addr + 253B PDU + 2B CRC).
+pub const MAX_ADU_RTU_LEN: u64 = 256u64
+
+/// Maximum Modbus TCP Application Data Unit (ADU) size in bytes (7B MBAP + 253B PDU).
+pub const MAX_ADU_TCP_LEN: u64 = 260u64
+
+/// Maximum decoded binary length of a Modbus ASCII frame (1B addr + 253B PDU + 1B LRC).
+pub const MAX_ADU_ASCII_BIN_LEN: u64 = 255u64
+
+/// Maximum wire length of a Modbus ASCII frame (`:` + 255*2 hex chars + `\r\n` = 513 bytes).
+pub const MAX_ADU_ASCII_LEN: u64 = 513u64
+
+/// Maximum coils readable in a single FC01/FC02 request (Modbus v1.1b3 §6.1 / §6.2).
+pub const MAX_READ_COILS: u16 = 2000u16
+
+/// Maximum registers readable in a single FC03/FC04 request (Modbus v1.1b3 §6.3 / §6.4).
+pub const MAX_READ_REGISTERS: u16 = 125u16
+
+/// Maximum coils writable in a single FC0F request (Modbus v1.1b3 §6.11).
+pub const MAX_WRITE_COILS: u16 = 1968u16
+
+/// Maximum registers writable in a single FC10 request (Modbus v1.1b3 §6.12).
+pub const MAX_WRITE_REGISTERS: u16 = 123u16
+
+/// Maximum read registers in FC17 (`ReadWriteMultipleRegisters`, Modbus v1.1b3 §6.17).
+pub const MAX_RW_READ_REGISTERS: u16 = 125u16
+
+/// Maximum write registers in FC17 (`ReadWriteMultipleRegisters`, Modbus v1.1b3 §6.17).
+pub const MAX_RW_WRITE_REGISTERS: u16 = 121u16
+
+/// Wire value representing ON in FC05 (`WriteSingleCoil`).
+pub const COIL_ON: u16 = 0xFF00u16
+
+/// Wire value representing OFF in FC05 (`WriteSingleCoil`).
+pub const COIL_OFF: u16 = 0x0000u16
+
+// ---------------------------------------------------------------------------
+// ModbusProto & FunctionCode
+// ---------------------------------------------------------------------------
+
+/// Modbus wire transport framing selection.
+@derive(Copy, Eq, Hash, Show)
+pub enum ModbusProto {
+    /// Modbus TCP / UDP with 7-byte MBAP header (no CRC/LRC).
+    Tcp
+    /// Modbus RTU binary serial framing with trailing 2-byte Little-Endian CRC-16/MODBUS.
+    Rtu
+    /// Modbus ASCII serial framing (`:` + uppercase hex + 1-byte LRC + `\r\n`).
+    Ascii
+}
+
+/// Official Modbus Application Protocol v1.1b3 Function Codes.
+@derive(Copy, Eq, Hash, Show)
+pub enum FunctionCode {
+    /// `0x01`: Read Coils (1..=2000 read/write bits).
+    ReadCoils
+    /// `0x02`: Read Discrete Inputs (1..=2000 read-only bits).
+    ReadDiscreteInputs
+    /// `0x03`: Read Holding Registers (1..=125 read/write 16-bit words).
+    ReadHoldingRegisters
+    /// `0x04`: Read Input Registers (1..=125 read-only 16-bit words).
+    ReadInputRegisters
+    /// `0x05`: Write Single Coil (`0xFF00` ON / `0x0000` OFF).
+    WriteSingleCoil
+    /// `0x06`: Write Single Holding Register.
+    WriteSingleRegister
+    /// `0x0F` (`15`): Write Multiple Coils (1..=1968 bits, LSB-first).
+    WriteMultipleCoils
+    /// `0x10` (`16`): Write Multiple Registers (1..=123 big-endian 16-bit words).
+    WriteMultipleRegisters
+    /// `0x16` (`22`): Mask Write Register (`(cur & and_mask) | (or_mask & ~and_mask)`).
+    MaskWriteRegister
+    /// `0x17` (`23`): Read/Write Multiple Registers (writes first, then reads).
+    ReadWriteMultipleRegisters
+}
+
+/// Convert `FunctionCode` to its wire byte.
+@inline(always)
+pub fn FunctionCode.to_u8(fc: FunctionCode) -> u8 {
+    match fc {
+        .ReadCoils => 0x01u8,
+        .ReadDiscreteInputs => 0x02u8,
+        .ReadHoldingRegisters => 0x03u8,
+        .ReadInputRegisters => 0x04u8,
+        .WriteSingleCoil => 0x05u8,
+        .WriteSingleRegister => 0x06u8,
+        .WriteMultipleCoils => 0x0Fu8,
+        .WriteMultipleRegisters => 0x10u8,
+        .MaskWriteRegister => 0x16u8,
+        .ReadWriteMultipleRegisters => 0x17u8,
+    }
+}
+
+/// Parse a wire byte into a supported `FunctionCode`.
+@inline(always)
+pub fn FunctionCode.from_u8(raw: u8) -> FunctionCode fails { ModbusError } {
+    match raw {
+        0x01u8 => .ReadCoils,
+        0x02u8 => .ReadDiscreteInputs,
+        0x03u8 => .ReadHoldingRegisters,
+        0x04u8 => .ReadInputRegisters,
+        0x05u8 => .WriteSingleCoil,
+        0x06u8 => .WriteSingleRegister,
+        0x0Fu8 => .WriteMultipleCoils,
+        0x10u8 => .WriteMultipleRegisters,
+        0x16u8 => .MaskWriteRegister,
+        0x17u8 => .ReadWriteMultipleRegisters,
+        _ => fail .UnsupportedFunction { code: raw },
+    }
+}
+
+/// True iff this function code performs a pure read operation (`FC01..FC04`).
+@inline(always)
+pub fn FunctionCode.is_read(fc: FunctionCode) -> bool {
+    fc is .ReadCoils | .ReadDiscreteInputs | .ReadHoldingRegisters | .ReadInputRegisters
+}
+
+/// True iff this function code mutates server storage (`FC05`, `FC06`, `FC0F`, `FC10`, `FC16`, `FC17`).
+@inline(always)
+pub fn FunctionCode.is_write(fc: FunctionCode) -> bool {
+    !fc.is_read()
+}
+
+/// Canonical Modbus specification name for this function code.
+pub fn FunctionCode.name(fc: FunctionCode) -> str {
+    match fc {
+        .ReadCoils => "Read Coils",
+        .ReadDiscreteInputs => "Read Discrete Inputs",
+        .ReadHoldingRegisters => "Read Holding Registers",
+        .ReadInputRegisters => "Read Input Registers",
+        .WriteSingleCoil => "Write Single Coil",
+        .WriteSingleRegister => "Write Single Register",
+        .WriteMultipleCoils => "Write Multiple Coils",
+        .WriteMultipleRegisters => "Write Multiple Registers",
+        .MaskWriteRegister => "Mask Write Register",
+        .ReadWriteMultipleRegisters => "Read/Write Multiple Registers",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MBAP Header (Modbus TCP / UDP)
+// ---------------------------------------------------------------------------
+
+/// Decoded 7-byte Modbus Application Protocol (MBAP) header for Modbus TCP/UDP.
+@derive(Copy, Eq, Show)
+pub struct MbapHeader {
+    /// Client-assigned transaction identifier echoed by the server.
+    pub tr_id: u16
+    /// Protocol identifier (must be `0x0000` for Modbus).
+    pub proto_id: u16
+    /// Number of following bytes: `1` (`unit_id`) + PDU length (`2..=254`).
+    pub length: u16
+    /// Unit / slave identifier (`0` = broadcast, `1..=255` = addressed device).
+    pub unit_id: u8
+}
+
+/// Decode and validate a 7-byte MBAP header from the start of `buf`.
+@inline
+pub fn MbapHeader.decode(buf: [u8]) -> MbapHeader fails { ModbusError } {
+    if buf.len() < MBAP_HEADER_LEN {
+        fail .TruncatedFrame { needed: MBAP_HEADER_LEN, actual: buf.len() }
+    }
+    let tr_id: u16 = std.bytes.load_u16_be(buf, 0u64)
+    let proto_id: u16 = std.bytes.load_u16_be(buf, 2u64)
+    if proto_id != MBAP_PROTOCOL_ID {
+        fail .InvalidProtocolId { proto_id }
+    }
+    let length: u16 = std.bytes.load_u16_be(buf, 4u64)
+    if length < 2u16 || length > 254u16 {
+        fail .InvalidMbapLength { length }
+    }
+    let unit_id: u8 = buf[6u64]
+    MbapHeader { tr_id, proto_id, length, unit_id }
+}
+
+/// Length of the PDU in bytes (`length - 1`).
+@inline(always)
+pub fn MbapHeader.pdu_len(h: MbapHeader) -> u64 {
+    h.length.to_u64() - 1u64
+}
+
+/// Total TCP ADU length in bytes (`6 + length`).
+@inline(always)
+pub fn MbapHeader.total_frame_len(h: MbapHeader) -> u64 {
+    6u64 + h.length.to_u64()
+}
+
+/// Encode this 7-byte MBAP header into `dst[0..7]`. Returns `7`.
+@inline
+pub fn MbapHeader.encode_into_slice(h: MbapHeader, mut dst: [u8]) -> u64 fails { ModbusError } {
+    if dst.len() < MBAP_HEADER_LEN {
+        fail .BufferTooSmall { needed: MBAP_HEADER_LEN, available: dst.len() }
+    }
+    dst[0u64] = (h.tr_id >> 8u16).to_u8()
+    dst[1u64] = (h.tr_id & 0x00FFu16).to_u8()
+    dst[2u64] = (h.proto_id >> 8u16).to_u8()
+    dst[3u64] = (h.proto_id & 0x00FFu16).to_u8()
+    dst[4u64] = (h.length >> 8u16).to_u8()
+    dst[5u64] = (h.length & 0x00FFu16).to_u8()
+    dst[6u64] = h.unit_id
+    MBAP_HEADER_LEN
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Iterators: CoilIter (LSB-first) & RegisterIter (u16 BE)
+// ---------------------------------------------------------------------------
+
+/// Compute the Modbus coil byte count (`ceil(quantity / 8)`).
+@inline(always)
+pub fn coil_byte_count(quantity: u16) -> u8 {
+    ((quantity.to_u64() + 7u64) >> 3u64).to_u8()
+}
+
+/// Zero-allocation `@derive(Copy)` iterator reading LSB-first packed coils from `[u8]`.
+@derive(Copy)
+pub struct CoilIter {
+    priv data: [u8]
+    priv index: u16
+    priv count: u16
+}
+
+/// Construct a `CoilIter` yielding `count` coils from LSB-first packed `data`
+/// (clamped to `data.len() * 8` if `count` exceeds available bits).
+@inline(always)
+pub fn CoilIter.new(data: [u8], count: u16) -> CoilIter {
+    let max_bits: u64 = data.len() * 8u64
+    let actual: u16 = if count.to_u64() > max_bits { max_bits.to_u16() } else { count }
+    CoilIter { data, index: 0u16, count: actual }
+}
+
+/// Number of unread coils remaining in this iterator.
+@inline(always)
+pub fn CoilIter.remaining(it: CoilIter) -> u16 {
+    it.count - it.index
+}
+
+/// Read the `i`-th coil directly (returns `.None` if `i >= count`).
+@inline(always)
+pub fn CoilIter.get_at(it: CoilIter, i: u16) -> Option<bool> {
+    if i >= it.count {
+        return .None
+    }
+    let byte_idx: u64 = (i >> 3u16).to_u64()
+    let bit_idx: u8 = (i & 7u16).to_u8()
+    .Some(((it.data[byte_idx] >> bit_idx) & 1u8) != 0u8)
+}
+
+/// Advance the iterator and return the next coil state (LSB-first per byte).
+@inline(always)
+pub fn CoilIter.next(mut it: CoilIter) -> Option<bool> {
+    if it.index >= it.count {
+        return .None
+    }
+    let i: u16 = it.index
+    it.index = i + 1u16
+    let byte_idx: u64 = (i >> 3u16).to_u64()
+    let bit_idx: u8 = (i & 7u16).to_u8()
+    .Some(((it.data[byte_idx] >> bit_idx) & 1u8) != 0u8)
+}
+
+/// Zero-allocation `@derive(Copy)` iterator reading big-endian 16-bit registers from `[u8]`.
+@derive(Copy)
+pub struct RegisterIter {
+    priv data: [u8]
+    priv pos: u64
+    priv end: u64
+}
+
+/// Construct a `RegisterIter` over big-endian 16-bit words in `data`.
+@inline(always)
+pub fn RegisterIter.new(data: [u8]) -> RegisterIter {
+    let aligned_end: u64 = data.len() & ~1u64
+    RegisterIter { data, pos: 0u64, end: aligned_end }
+}
+
+/// Number of unread 16-bit registers remaining.
+@inline(always)
+pub fn RegisterIter.remaining(it: RegisterIter) -> u64 {
+    (it.end - it.pos) >> 1u64
+}
+
+/// Read register at index `i` directly without advancing (returns `.None` if out of bounds).
+@inline(always)
+pub fn RegisterIter.get_at(it: RegisterIter, i: u64) -> Option<u16> {
+    let off: u64 = i << 1u64
+    if off + 2u64 > it.end {
+        return .None
+    }
+    .Some(std.bytes.load_u16_be(it.data, off))
+}
+
+/// Advance the iterator and return the next big-endian `u16` register.
+@inline(always)
+pub fn RegisterIter.next(mut it: RegisterIter) -> Option<u16> {
+    if it.pos + 2u64 > it.end {
+        return .None
+    }
+    let v: u16 = std.bytes.load_u16_be(it.data, it.pos)
+    it.pos += 2u64
+    .Some(v)
+}
+
+/// Pack `coils` LSB-first into `dst` (Modbus FC01/02/0F wire format). Returns bytes written.
+@inline
+pub fn pack_coils_into_slice(coils: [bool], mut dst: [u8]) -> u64 fails { ModbusError } {
+    let n: u64 = coils.len()
+    let needed: u64 = (n + 7u64) >> 3u64
+    if dst.len() < needed {
+        fail .BufferTooSmall { needed, available: dst.len() }
+    }
+    let i: u64 = 0u64
+    let byte_i: u64 = 0u64
+    while i < n {
+        let acc: u8 = 0u8
+        let bit: u8 = 0u8
+        while bit < 8u8 && i < n {
+            if coils[i] {
+                acc = acc | (1u8 << bit)
+            }
+            i += 1u64
+            bit += 1u8
+        }
+        dst[byte_i] = acc
+        byte_i += 1u64
+    }
+    needed
+}
+
+/// Pack 16-bit `regs` in Big-Endian order into `dst`. Returns bytes written (`regs.len() * 2`).
+@inline
+pub fn pack_registers_into_slice(regs: [u16], mut dst: [u8]) -> u64 fails { ModbusError } {
+    let n: u64 = regs.len()
+    let needed: u64 = n << 1u64
+    if dst.len() < needed {
+        fail .BufferTooSmall { needed, available: dst.len() }
+    }
+    let i: u64 = 0u64
+    let out: u64 = 0u64
+    while i < n {
+        let v: u16 = regs[i]
+        dst[out] = (v >> 8u16).to_u8()
+        dst[out + 1u64] = (v & 0x00FFu16).to_u8()
+        i += 1u64
+        out += 2u64
+    }
+    needed
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation RequestPduView & ResponsePduView
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` decoded Modbus Request PDU.
+@derive(Copy)
+pub enum RequestPduView {
+    /// FC01 (`0x01`): Read Coils.
+    ReadCoils { pub start_addr: u16, pub quantity: u16 }
+    /// FC02 (`0x02`): Read Discrete Inputs.
+    ReadDiscreteInputs { pub start_addr: u16, pub quantity: u16 }
+    /// FC03 (`0x03`): Read Holding Registers.
+    ReadHoldingRegisters { pub start_addr: u16, pub quantity: u16 }
+    /// FC04 (`0x04`): Read Input Registers.
+    ReadInputRegisters { pub start_addr: u16, pub quantity: u16 }
+    /// FC05 (`0x05`): Write Single Coil.
+    WriteSingleCoil { pub address: u16, pub value: bool }
+    /// FC06 (`0x06`): Write Single Holding Register.
+    WriteSingleRegister { pub address: u16, pub value: u16 }
+    /// FC0F (`0x0F`): Write Multiple Coils (`data` borrows LSB-first packed bits).
+    WriteMultipleCoils { pub start_addr: u16, pub quantity: u16, pub data: [u8] }
+    /// FC10 (`0x10`): Write Multiple Registers (`data` borrows big-endian `u16` bytes).
+    WriteMultipleRegisters { pub start_addr: u16, pub quantity: u16, pub data: [u8] }
+    /// FC16 (`0x16`): Mask Write Register.
+    MaskWriteRegister { pub address: u16, pub and_mask: u16, pub or_mask: u16 }
+    /// FC17 (`0x17`): Read/Write Multiple Registers.
+    ReadWriteMultipleRegisters {
+        pub read_start: u16,
+        pub read_qty: u16,
+        pub write_start: u16,
+        pub write_qty: u16,
+        pub write_data: [u8],
+    }
+}
+
+/// Return the `FunctionCode` for this request PDU.
+@inline(always)
+pub fn RequestPduView.function_code(p: RequestPduView) -> FunctionCode {
+    match p {
+        .ReadCoils { .. } => .ReadCoils,
+        .ReadDiscreteInputs { .. } => .ReadDiscreteInputs,
+        .ReadHoldingRegisters { .. } => .ReadHoldingRegisters,
+        .ReadInputRegisters { .. } => .ReadInputRegisters,
+        .WriteSingleCoil { .. } => .WriteSingleCoil,
+        .WriteSingleRegister { .. } => .WriteSingleRegister,
+        .WriteMultipleCoils { .. } => .WriteMultipleCoils,
+        .WriteMultipleRegisters { .. } => .WriteMultipleRegisters,
+        .MaskWriteRegister { .. } => .MaskWriteRegister,
+        .ReadWriteMultipleRegisters { .. } => .ReadWriteMultipleRegisters,
+    }
+}
+
+/// Return a `CoilIter` for `WriteMultipleCoils`, or an empty iterator otherwise.
+@inline(always)
+pub fn RequestPduView.coils(p: RequestPduView) -> CoilIter {
+    match p {
+        .WriteMultipleCoils { quantity, data, .. } => CoilIter.new(data, quantity),
+        _ => CoilIter.new([], 0u16),
+    }
+}
+
+/// Return a `RegisterIter` for `WriteMultipleRegisters` or `ReadWriteMultipleRegisters`.
+@inline(always)
+pub fn RequestPduView.registers(p: RequestPduView) -> RegisterIter {
+    match p {
+        .WriteMultipleRegisters { data, .. } => RegisterIter.new(data),
+        .ReadWriteMultipleRegisters { write_data, .. } => RegisterIter.new(write_data),
+        _ => RegisterIter.new([]),
+    }
+}
+
+/// Zero-allocation `@derive(Copy)` decoded Modbus Response PDU.
+@derive(Copy)
+pub enum ResponsePduView {
+    /// FC01 (`0x01`) response: packed LSB-first coil status bytes.
+    ReadCoils { pub data: [u8] }
+    /// FC02 (`0x02`) response: packed LSB-first discrete input status bytes.
+    ReadDiscreteInputs { pub data: [u8] }
+    /// FC03 (`0x03`) response: big-endian 16-bit holding register bytes.
+    ReadHoldingRegisters { pub data: [u8] }
+    /// FC04 (`0x04`) response: big-endian 16-bit input register bytes.
+    ReadInputRegisters { pub data: [u8] }
+    /// FC05 (`0x05`) response: echoed coil address and value.
+    WriteSingleCoil { pub address: u16, pub value: bool }
+    /// FC06 (`0x06`) response: echoed register address and value.
+    WriteSingleRegister { pub address: u16, pub value: u16 }
+    /// FC0F (`0x0F`) response: echoed start address and quantity of coils written.
+    WriteMultipleCoils { pub start_addr: u16, pub quantity: u16 }
+    /// FC10 (`0x10`) response: echoed start address and quantity of registers written.
+    WriteMultipleRegisters { pub start_addr: u16, pub quantity: u16 }
+    /// FC16 (`0x16`) response: echoed address and masks.
+    MaskWriteRegister { pub address: u16, pub and_mask: u16, pub or_mask: u16 }
+    /// FC17 (`0x17`) response: big-endian 16-bit read register bytes.
+    ReadWriteMultipleRegisters { pub data: [u8] }
+    /// Exception response (`0x80 | function_code`, `code`).
+    Exception { pub function_code: u8, pub code: ExceptionCode }
+}
+
+/// Return the raw wire function byte (`0x80 | fc` for exception responses).
+@inline(always)
+pub fn ResponsePduView.raw_function_code(p: ResponsePduView) -> u8 {
+    match p {
+        .ReadCoils { .. } => 0x01u8,
+        .ReadDiscreteInputs { .. } => 0x02u8,
+        .ReadHoldingRegisters { .. } => 0x03u8,
+        .ReadInputRegisters { .. } => 0x04u8,
+        .WriteSingleCoil { .. } => 0x05u8,
+        .WriteSingleRegister { .. } => 0x06u8,
+        .WriteMultipleCoils { .. } => 0x0Fu8,
+        .WriteMultipleRegisters { .. } => 0x10u8,
+        .MaskWriteRegister { .. } => 0x16u8,
+        .ReadWriteMultipleRegisters { .. } => 0x17u8,
+        .Exception { function_code, .. } => function_code | 0x80u8,
+    }
+}
+
+/// Return a zero-allocation `CoilIter` yielding `count` bits for `ReadCoils` / `ReadDiscreteInputs`.
+@inline(always)
+pub fn ResponsePduView.coils(p: ResponsePduView, count: u16) -> CoilIter {
+    match p {
+        .ReadCoils { data } | .ReadDiscreteInputs { data } => CoilIter.new(data, count),
+        _ => CoilIter.new([], 0u16),
+    }
+}
+
+/// Return a zero-allocation `RegisterIter` for `ReadHoldingRegisters`, `ReadInputRegisters`,
+/// or `ReadWriteMultipleRegisters`.
+@inline(always)
+pub fn ResponsePduView.registers(p: ResponsePduView) -> RegisterIter {
+    match p {
+        .ReadHoldingRegisters { data }
+        | .ReadInputRegisters { data }
+        | .ReadWriteMultipleRegisters { data } => RegisterIter.new(data),
+        _ => RegisterIter.new([]),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PDU Parsers & Encoders (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Parse and strictly validate a Modbus Request PDU (`[fc, body...]`).
+@inline
+pub fn parse_request_pdu(pdu: [u8]) -> RequestPduView fails { ModbusError } {
+    let n: u64 = pdu.len()
+    if n == 0u64 {
+        fail .TruncatedFrame { needed: 1u64, actual: 0u64 }
+    }
+    if n > MAX_PDU_LEN {
+        fail .FrameTooLarge { size: n, max: MAX_PDU_LEN }
+    }
+    let fc: u8 = pdu[0u64]
+    match fc {
+        0x01u8 | 0x02u8 => {
+            if n != 5u64 {
+                if n < 5u64 {
+                    fail .TruncatedFrame { needed: 5u64, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: 5u64, actual: n }
+            }
+            let start_addr: u16 = std.bytes.load_u16_be(pdu, 1u64)
+            let quantity: u16 = std.bytes.load_u16_be(pdu, 3u64)
+            if quantity == 0u16 || quantity > MAX_READ_COILS {
+                fail .InvalidQuantity { quantity, max: MAX_READ_COILS }
+            }
+            if fc == 0x01u8 {
+                return .ReadCoils { start_addr, quantity }
+            }
+            return .ReadDiscreteInputs { start_addr, quantity }
+        },
+        0x03u8 | 0x04u8 => {
+            if n != 5u64 {
+                if n < 5u64 {
+                    fail .TruncatedFrame { needed: 5u64, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: 5u64, actual: n }
+            }
+            let start_addr: u16 = std.bytes.load_u16_be(pdu, 1u64)
+            let quantity: u16 = std.bytes.load_u16_be(pdu, 3u64)
+            if quantity == 0u16 || quantity > MAX_READ_REGISTERS {
+                fail .InvalidQuantity { quantity, max: MAX_READ_REGISTERS }
+            }
+            if fc == 0x03u8 {
+                return .ReadHoldingRegisters { start_addr, quantity }
+            }
+            return .ReadInputRegisters { start_addr, quantity }
+        },
+        0x05u8 => {
+            if n != 5u64 {
+                if n < 5u64 {
+                    fail .TruncatedFrame { needed: 5u64, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: 5u64, actual: n }
+            }
+            let address: u16 = std.bytes.load_u16_be(pdu, 1u64)
+            let raw: u16 = std.bytes.load_u16_be(pdu, 3u64)
+            if raw == COIL_ON {
+                return .WriteSingleCoil { address, value: true }
+            }
+            if raw == COIL_OFF {
+                return .WriteSingleCoil { address, value: false }
+            }
+            fail .InvalidCoilValue { raw }
+        },
+        0x06u8 => {
+            if n != 5u64 {
+                if n < 5u64 {
+                    fail .TruncatedFrame { needed: 5u64, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: 5u64, actual: n }
+            }
+            let address: u16 = std.bytes.load_u16_be(pdu, 1u64)
+            let value: u16 = std.bytes.load_u16_be(pdu, 3u64)
+            return .WriteSingleRegister { address, value }
+        },
+        0x0Fu8 => {
+            if n < 6u64 {
+                fail .TruncatedFrame { needed: 6u64, actual: n }
+            }
+            let start_addr: u16 = std.bytes.load_u16_be(pdu, 1u64)
+            let quantity: u16 = std.bytes.load_u16_be(pdu, 3u64)
+            if quantity == 0u16 || quantity > MAX_WRITE_COILS {
+                fail .InvalidQuantity { quantity, max: MAX_WRITE_COILS }
+            }
+            let byte_count: u8 = pdu[5u64]
+            let expected_bc: u8 = coil_byte_count(quantity)
+            if byte_count != expected_bc {
+                fail .InvalidByteCount { expected: expected_bc, actual: byte_count }
+            }
+            let expected_len: u64 = 6u64 + byte_count.to_u64()
+            if n != expected_len {
+                if n < expected_len {
+                    fail .TruncatedFrame { needed: expected_len, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: expected_len, actual: n }
+            }
+            return .WriteMultipleCoils { start_addr, quantity, data: pdu[6u64..expected_len] }
+        },
+        0x10u8 => {
+            if n < 6u64 {
+                fail .TruncatedFrame { needed: 6u64, actual: n }
+            }
+            let start_addr: u16 = std.bytes.load_u16_be(pdu, 1u64)
+            let quantity: u16 = std.bytes.load_u16_be(pdu, 3u64)
+            if quantity == 0u16 || quantity > MAX_WRITE_REGISTERS {
+                fail .InvalidQuantity { quantity, max: MAX_WRITE_REGISTERS }
+            }
+            let byte_count: u8 = pdu[5u64]
+            let expected_bc: u8 = (quantity << 1u16).to_u8()
+            if byte_count != expected_bc {
+                fail .InvalidByteCount { expected: expected_bc, actual: byte_count }
+            }
+            let expected_len: u64 = 6u64 + byte_count.to_u64()
+            if n != expected_len {
+                if n < expected_len {
+                    fail .TruncatedFrame { needed: expected_len, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: expected_len, actual: n }
+            }
+            return .WriteMultipleRegisters { start_addr, quantity, data: pdu[6u64..expected_len] }
+        },
+        0x16u8 => {
+            if n != 7u64 {
+                if n < 7u64 {
+                    fail .TruncatedFrame { needed: 7u64, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: 7u64, actual: n }
+            }
+            let address: u16 = std.bytes.load_u16_be(pdu, 1u64)
+            let and_mask: u16 = std.bytes.load_u16_be(pdu, 3u64)
+            let or_mask: u16 = std.bytes.load_u16_be(pdu, 5u64)
+            return .MaskWriteRegister { address, and_mask, or_mask }
+        },
+        0x17u8 => {
+            if n < 10u64 {
+                fail .TruncatedFrame { needed: 10u64, actual: n }
+            }
+            let read_start: u16 = std.bytes.load_u16_be(pdu, 1u64)
+            let read_qty: u16 = std.bytes.load_u16_be(pdu, 3u64)
+            if read_qty == 0u16 || read_qty > MAX_RW_READ_REGISTERS {
+                fail .InvalidQuantity { quantity: read_qty, max: MAX_RW_READ_REGISTERS }
+            }
+            let write_start: u16 = std.bytes.load_u16_be(pdu, 5u64)
+            let write_qty: u16 = std.bytes.load_u16_be(pdu, 7u64)
+            if write_qty == 0u16 || write_qty > MAX_RW_WRITE_REGISTERS {
+                fail .InvalidQuantity { quantity: write_qty, max: MAX_RW_WRITE_REGISTERS }
+            }
+            let byte_count: u8 = pdu[9u64]
+            let expected_bc: u8 = (write_qty << 1u16).to_u8()
+            if byte_count != expected_bc {
+                fail .InvalidByteCount { expected: expected_bc, actual: byte_count }
+            }
+            let expected_len: u64 = 10u64 + byte_count.to_u64()
+            if n != expected_len {
+                if n < expected_len {
+                    fail .TruncatedFrame { needed: expected_len, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: expected_len, actual: n }
+            }
+            return .ReadWriteMultipleRegisters {
+                read_start,
+                read_qty,
+                write_start,
+                write_qty,
+                write_data: pdu[10u64..expected_len],
+            }
+        },
+        _ => fail .UnsupportedFunction { code: fc },
+    }
+}
+
+/// Parse and strictly validate a Modbus Response PDU (`[fc, body...]` or `[0x80|fc, exc]`).
+@inline
+pub fn parse_response_pdu(pdu: [u8]) -> ResponsePduView fails { ModbusError } {
+    let n: u64 = pdu.len()
+    if n < 2u64 {
+        fail .TruncatedFrame { needed: 2u64, actual: n }
+    }
+    if n > MAX_PDU_LEN {
+        fail .FrameTooLarge { size: n, max: MAX_PDU_LEN }
+    }
+    let fc: u8 = pdu[0u64]
+    if fc >= 0x80u8 {
+        if n != 2u64 {
+            fail .FrameLengthMismatch { declared: 2u64, actual: n }
+        }
+        let code: ExceptionCode = ExceptionCode.from_u8(pdu[1u64])?
+        return .Exception { function_code: fc & 0x7Fu8, code }
+    }
+    match fc {
+        0x01u8 | 0x02u8 => {
+            let bc: u8 = pdu[1u64]
+            if bc == 0u8 || bc > 250u8 {
+                fail .InvalidByteCount { expected: 1u8, actual: bc }
+            }
+            let expected_len: u64 = 2u64 + bc.to_u64()
+            if n != expected_len {
+                if n < expected_len {
+                    fail .TruncatedFrame { needed: expected_len, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: expected_len, actual: n }
+            }
+            if fc == 0x01u8 {
+                return .ReadCoils { data: pdu[2u64..expected_len] }
+            }
+            return .ReadDiscreteInputs { data: pdu[2u64..expected_len] }
+        },
+        0x03u8 | 0x04u8 | 0x17u8 => {
+            let bc: u8 = pdu[1u64]
+            if bc == 0u8 || (bc & 1u8) != 0u8 || bc > 250u8 {
+                fail .InvalidByteCount { expected: 2u8, actual: bc }
+            }
+            let expected_len: u64 = 2u64 + bc.to_u64()
+            if n != expected_len {
+                if n < expected_len {
+                    fail .TruncatedFrame { needed: expected_len, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: expected_len, actual: n }
+            }
+            if fc == 0x03u8 {
+                return .ReadHoldingRegisters { data: pdu[2u64..expected_len] }
+            }
+            if fc == 0x04u8 {
+                return .ReadInputRegisters { data: pdu[2u64..expected_len] }
+            }
+            return .ReadWriteMultipleRegisters { data: pdu[2u64..expected_len] }
+        },
+        0x05u8 => {
+            if n != 5u64 {
+                if n < 5u64 {
+                    fail .TruncatedFrame { needed: 5u64, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: 5u64, actual: n }
+            }
+            let address: u16 = std.bytes.load_u16_be(pdu, 1u64)
+            let raw: u16 = std.bytes.load_u16_be(pdu, 3u64)
+            if raw == COIL_ON {
+                return .WriteSingleCoil { address, value: true }
+            }
+            if raw == COIL_OFF {
+                return .WriteSingleCoil { address, value: false }
+            }
+            fail .InvalidCoilValue { raw }
+        },
+        0x06u8 => {
+            if n != 5u64 {
+                if n < 5u64 {
+                    fail .TruncatedFrame { needed: 5u64, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: 5u64, actual: n }
+            }
+            let address: u16 = std.bytes.load_u16_be(pdu, 1u64)
+            let value: u16 = std.bytes.load_u16_be(pdu, 3u64)
+            return .WriteSingleRegister { address, value }
+        },
+        0x0Fu8 => {
+            if n != 5u64 {
+                if n < 5u64 {
+                    fail .TruncatedFrame { needed: 5u64, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: 5u64, actual: n }
+            }
+            let start_addr: u16 = std.bytes.load_u16_be(pdu, 1u64)
+            let quantity: u16 = std.bytes.load_u16_be(pdu, 3u64)
+            if quantity == 0u16 || quantity > MAX_WRITE_COILS {
+                fail .InvalidQuantity { quantity, max: MAX_WRITE_COILS }
+            }
+            return .WriteMultipleCoils { start_addr, quantity }
+        },
+        0x10u8 => {
+            if n != 5u64 {
+                if n < 5u64 {
+                    fail .TruncatedFrame { needed: 5u64, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: 5u64, actual: n }
+            }
+            let start_addr: u16 = std.bytes.load_u16_be(pdu, 1u64)
+            let quantity: u16 = std.bytes.load_u16_be(pdu, 3u64)
+            if quantity == 0u16 || quantity > MAX_WRITE_REGISTERS {
+                fail .InvalidQuantity { quantity, max: MAX_WRITE_REGISTERS }
+            }
+            return .WriteMultipleRegisters { start_addr, quantity }
+        },
+        0x16u8 => {
+            if n != 7u64 {
+                if n < 7u64 {
+                    fail .TruncatedFrame { needed: 7u64, actual: n }
+                }
+                fail .FrameLengthMismatch { declared: 7u64, actual: n }
+            }
+            let address: u16 = std.bytes.load_u16_be(pdu, 1u64)
+            let and_mask: u16 = std.bytes.load_u16_be(pdu, 3u64)
+            let or_mask: u16 = std.bytes.load_u16_be(pdu, 5u64)
+            return .MaskWriteRegister { address, and_mask, or_mask }
+        },
+        _ => fail .UnsupportedFunction { code: fc },
+    }
+}
+
+/// Write a `u16` in Big-Endian order into `dst[at..at + 2]`.
+@inline(always)
+priv fn put_u16_be(mut dst: [u8], at: u64, v: u16) {
+    dst[at] = (v >> 8u16).to_u8()
+    dst[at + 1u64] = (v & 0x00FFu16).to_u8()
+}
+
+/// Encode a `RequestPduView` directly into `dst` (zero heap allocations). Returns bytes written.
+@inline
+pub fn encode_request_pdu_into_slice(req: RequestPduView, mut dst: [u8]) -> u64 fails { ModbusError } {
+    match req {
+        .ReadCoils { start_addr, quantity } => {
+            if quantity == 0u16 || quantity > MAX_READ_COILS {
+                fail .InvalidQuantity { quantity, max: MAX_READ_COILS }
+            }
+            if dst.len() < 5u64 {
+                fail .BufferTooSmall { needed: 5u64, available: dst.len() }
+            }
+            dst[0u64] = 0x01u8
+            put_u16_be(mut dst, 1u64, start_addr)
+            put_u16_be(mut dst, 3u64, quantity)
+            return 5u64
+        },
+        .ReadDiscreteInputs { start_addr, quantity } => {
+            if quantity == 0u16 || quantity > MAX_READ_COILS {
+                fail .InvalidQuantity { quantity, max: MAX_READ_COILS }
+            }
+            if dst.len() < 5u64 {
+                fail .BufferTooSmall { needed: 5u64, available: dst.len() }
+            }
+            dst[0u64] = 0x02u8
+            put_u16_be(mut dst, 1u64, start_addr)
+            put_u16_be(mut dst, 3u64, quantity)
+            return 5u64
+        },
+        .ReadHoldingRegisters { start_addr, quantity } => {
+            if quantity == 0u16 || quantity > MAX_READ_REGISTERS {
+                fail .InvalidQuantity { quantity, max: MAX_READ_REGISTERS }
+            }
+            if dst.len() < 5u64 {
+                fail .BufferTooSmall { needed: 5u64, available: dst.len() }
+            }
+            dst[0u64] = 0x03u8
+            put_u16_be(mut dst, 1u64, start_addr)
+            put_u16_be(mut dst, 3u64, quantity)
+            return 5u64
+        },
+        .ReadInputRegisters { start_addr, quantity } => {
+            if quantity == 0u16 || quantity > MAX_READ_REGISTERS {
+                fail .InvalidQuantity { quantity, max: MAX_READ_REGISTERS }
+            }
+            if dst.len() < 5u64 {
+                fail .BufferTooSmall { needed: 5u64, available: dst.len() }
+            }
+            dst[0u64] = 0x04u8
+            put_u16_be(mut dst, 1u64, start_addr)
+            put_u16_be(mut dst, 3u64, quantity)
+            return 5u64
+        },
+        .WriteSingleCoil { address, value } => {
+            if dst.len() < 5u64 {
+                fail .BufferTooSmall { needed: 5u64, available: dst.len() }
+            }
+            dst[0u64] = 0x05u8
+            put_u16_be(mut dst, 1u64, address)
+            put_u16_be(mut dst, 3u64, if value { COIL_ON } else { COIL_OFF })
+            return 5u64
+        },
+        .WriteSingleRegister { address, value } => {
+            if dst.len() < 5u64 {
+                fail .BufferTooSmall { needed: 5u64, available: dst.len() }
+            }
+            dst[0u64] = 0x06u8
+            put_u16_be(mut dst, 1u64, address)
+            put_u16_be(mut dst, 3u64, value)
+            return 5u64
+        },
+        .WriteMultipleCoils { start_addr, quantity, data } => {
+            if quantity == 0u16 || quantity > MAX_WRITE_COILS {
+                fail .InvalidQuantity { quantity, max: MAX_WRITE_COILS }
+            }
+            let expected_bc: u8 = coil_byte_count(quantity)
+            if data.len() != expected_bc.to_u64() {
+                fail .InvalidByteCount { expected: expected_bc, actual: data.len().to_u8() }
+            }
+            let needed: u64 = 6u64 + data.len()
+            if dst.len() < needed {
+                fail .BufferTooSmall { needed, available: dst.len() }
+            }
+            dst[0u64] = 0x0Fu8
+            put_u16_be(mut dst, 1u64, start_addr)
+            put_u16_be(mut dst, 3u64, quantity)
+            dst[5u64] = expected_bc
+            let _ = std.slice.copy_bytes(mut dst[6u64..needed], data)
+            return needed
+        },
+        .WriteMultipleRegisters { start_addr, quantity, data } => {
+            if quantity == 0u16 || quantity > MAX_WRITE_REGISTERS {
+                fail .InvalidQuantity { quantity, max: MAX_WRITE_REGISTERS }
+            }
+            let expected_bc: u8 = (quantity << 1u16).to_u8()
+            if data.len() != expected_bc.to_u64() {
+                fail .InvalidByteCount { expected: expected_bc, actual: data.len().to_u8() }
+            }
+            let needed: u64 = 6u64 + data.len()
+            if dst.len() < needed {
+                fail .BufferTooSmall { needed, available: dst.len() }
+            }
+            dst[0u64] = 0x10u8
+            put_u16_be(mut dst, 1u64, start_addr)
+            put_u16_be(mut dst, 3u64, quantity)
+            dst[5u64] = expected_bc
+            let _ = std.slice.copy_bytes(mut dst[6u64..needed], data)
+            return needed
+        },
+        .MaskWriteRegister { address, and_mask, or_mask } => {
+            if dst.len() < 7u64 {
+                fail .BufferTooSmall { needed: 7u64, available: dst.len() }
+            }
+            dst[0u64] = 0x16u8
+            put_u16_be(mut dst, 1u64, address)
+            put_u16_be(mut dst, 3u64, and_mask)
+            put_u16_be(mut dst, 5u64, or_mask)
+            return 7u64
+        },
+        .ReadWriteMultipleRegisters { read_start, read_qty, write_start, write_qty, write_data } => {
+            if read_qty == 0u16 || read_qty > MAX_RW_READ_REGISTERS {
+                fail .InvalidQuantity { quantity: read_qty, max: MAX_RW_READ_REGISTERS }
+            }
+            if write_qty == 0u16 || write_qty > MAX_RW_WRITE_REGISTERS {
+                fail .InvalidQuantity { quantity: write_qty, max: MAX_RW_WRITE_REGISTERS }
+            }
+            let expected_bc: u8 = (write_qty << 1u16).to_u8()
+            if write_data.len() != expected_bc.to_u64() {
+                fail .InvalidByteCount { expected: expected_bc, actual: write_data.len().to_u8() }
+            }
+            let needed: u64 = 10u64 + write_data.len()
+            if dst.len() < needed {
+                fail .BufferTooSmall { needed, available: dst.len() }
+            }
+            dst[0u64] = 0x17u8
+            put_u16_be(mut dst, 1u64, read_start)
+            put_u16_be(mut dst, 3u64, read_qty)
+            put_u16_be(mut dst, 5u64, write_start)
+            put_u16_be(mut dst, 7u64, write_qty)
+            dst[9u64] = expected_bc
+            let _ = std.slice.copy_bytes(mut dst[10u64..needed], write_data)
+            return needed
+        },
+    }
+}
+
+/// Encode a `ResponsePduView` directly into `dst` (zero heap allocations). Returns bytes written.
+@inline
+pub fn encode_response_pdu_into_slice(resp: ResponsePduView, mut dst: [u8]) -> u64 fails { ModbusError } {
+    match resp {
+        .ReadCoils { data } => {
+            let n: u64 = data.len()
+            if n == 0u64 || n > 250u64 {
+                fail .InvalidByteCount { expected: 1u8, actual: n.to_u8() }
+            }
+            let needed: u64 = 2u64 + n
+            if dst.len() < needed {
+                fail .BufferTooSmall { needed, available: dst.len() }
+            }
+            dst[0u64] = 0x01u8
+            dst[1u64] = n.to_u8()
+            let _ = std.slice.copy_bytes(mut dst[2u64..needed], data)
+            return needed
+        },
+        .ReadDiscreteInputs { data } => {
+            let n: u64 = data.len()
+            if n == 0u64 || n > 250u64 {
+                fail .InvalidByteCount { expected: 1u8, actual: n.to_u8() }
+            }
+            let needed: u64 = 2u64 + n
+            if dst.len() < needed {
+                fail .BufferTooSmall { needed, available: dst.len() }
+            }
+            dst[0u64] = 0x02u8
+            dst[1u64] = n.to_u8()
+            let _ = std.slice.copy_bytes(mut dst[2u64..needed], data)
+            return needed
+        },
+        .ReadHoldingRegisters { data } => {
+            let n: u64 = data.len()
+            if n == 0u64 || (n & 1u64) != 0u64 || n > 250u64 {
+                fail .InvalidByteCount { expected: 2u8, actual: n.to_u8() }
+            }
+            let needed: u64 = 2u64 + n
+            if dst.len() < needed {
+                fail .BufferTooSmall { needed, available: dst.len() }
+            }
+            dst[0u64] = 0x03u8
+            dst[1u64] = n.to_u8()
+            let _ = std.slice.copy_bytes(mut dst[2u64..needed], data)
+            return needed
+        },
+        .ReadInputRegisters { data } => {
+            let n: u64 = data.len()
+            if n == 0u64 || (n & 1u64) != 0u64 || n > 250u64 {
+                fail .InvalidByteCount { expected: 2u8, actual: n.to_u8() }
+            }
+            let needed: u64 = 2u64 + n
+            if dst.len() < needed {
+                fail .BufferTooSmall { needed, available: dst.len() }
+            }
+            dst[0u64] = 0x04u8
+            dst[1u64] = n.to_u8()
+            let _ = std.slice.copy_bytes(mut dst[2u64..needed], data)
+            return needed
+        },
+        .WriteSingleCoil { address, value } => {
+            if dst.len() < 5u64 {
+                fail .BufferTooSmall { needed: 5u64, available: dst.len() }
+            }
+            dst[0u64] = 0x05u8
+            put_u16_be(mut dst, 1u64, address)
+            put_u16_be(mut dst, 3u64, if value { COIL_ON } else { COIL_OFF })
+            return 5u64
+        },
+        .WriteSingleRegister { address, value } => {
+            if dst.len() < 5u64 {
+                fail .BufferTooSmall { needed: 5u64, available: dst.len() }
+            }
+            dst[0u64] = 0x06u8
+            put_u16_be(mut dst, 1u64, address)
+            put_u16_be(mut dst, 3u64, value)
+            return 5u64
+        },
+        .WriteMultipleCoils { start_addr, quantity } => {
+            if quantity == 0u16 || quantity > MAX_WRITE_COILS {
+                fail .InvalidQuantity { quantity, max: MAX_WRITE_COILS }
+            }
+            if dst.len() < 5u64 {
+                fail .BufferTooSmall { needed: 5u64, available: dst.len() }
+            }
+            dst[0u64] = 0x0Fu8
+            put_u16_be(mut dst, 1u64, start_addr)
+            put_u16_be(mut dst, 3u64, quantity)
+            return 5u64
+        },
+        .WriteMultipleRegisters { start_addr, quantity } => {
+            if quantity == 0u16 || quantity > MAX_WRITE_REGISTERS {
+                fail .InvalidQuantity { quantity, max: MAX_WRITE_REGISTERS }
+            }
+            if dst.len() < 5u64 {
+                fail .BufferTooSmall { needed: 5u64, available: dst.len() }
+            }
+            dst[0u64] = 0x10u8
+            put_u16_be(mut dst, 1u64, start_addr)
+            put_u16_be(mut dst, 3u64, quantity)
+            return 5u64
+        },
+        .MaskWriteRegister { address, and_mask, or_mask } => {
+            if dst.len() < 7u64 {
+                fail .BufferTooSmall { needed: 7u64, available: dst.len() }
+            }
+            dst[0u64] = 0x16u8
+            put_u16_be(mut dst, 1u64, address)
+            put_u16_be(mut dst, 3u64, and_mask)
+            put_u16_be(mut dst, 5u64, or_mask)
+            return 7u64
+        },
+        .ReadWriteMultipleRegisters { data } => {
+            let n: u64 = data.len()
+            if n == 0u64 || (n & 1u64) != 0u64 || n > 250u64 {
+                fail .InvalidByteCount { expected: 2u8, actual: n.to_u8() }
+            }
+            let needed: u64 = 2u64 + n
+            if dst.len() < needed {
+                fail .BufferTooSmall { needed, available: dst.len() }
+            }
+            dst[0u64] = 0x17u8
+            dst[1u64] = n.to_u8()
+            let _ = std.slice.copy_bytes(mut dst[2u64..needed], data)
+            return needed
+        },
+        .Exception { function_code, code } => {
+            if dst.len() < 2u64 {
+                fail .BufferTooSmall { needed: 2u64, available: dst.len() }
+            }
+            dst[0u64] = function_code | 0x80u8
+            dst[1u64] = code.to_u8()
+            return 2u64
+        },
+    }
+}

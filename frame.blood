@@ -1,0 +1,588 @@
+/// Zero-allocation transport frame parsers and encoders for Modbus TCP (MBAP),
+/// Modbus RTU (CRC-16/MODBUS Little-Endian), and Modbus ASCII (`:` + uppercase hex + LRC + `\r\n`),
+/// plus `std.bytes.Bytes` convenience encoders.
+///
+/// 100% pure Blood (`caps: []`, `0 unsafe`, zero heap allocations in all `parse_*` and `*_into_slice` APIs).
+namespace modbus_wire
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation RequestView & ResponseView
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` decoded Modbus request ADU across TCP, RTU, or ASCII.
+@derive(Copy)
+pub struct RequestView {
+    /// Wire transport framing used by this ADU.
+    pub proto: ModbusProto
+    /// MBAP Transaction ID (`0` for RTU and ASCII).
+    pub tr_id: u16
+    /// Unit / slave ID (`0` = broadcast, `1..=255` = addressed device).
+    pub unit_id: u8
+    /// Decoded Modbus request PDU (slices borrow directly from frame or ASCII scratch buffer).
+    pub pdu: RequestPduView
+    /// Total ADU wire length in bytes.
+    pub frame_len: u64
+}
+
+/// Zero-allocation `@derive(Copy)` decoded Modbus response ADU across TCP, RTU, or ASCII.
+@derive(Copy)
+pub struct ResponseView {
+    /// Wire transport framing used by this ADU.
+    pub proto: ModbusProto
+    /// MBAP Transaction ID (`0` for RTU and ASCII).
+    pub tr_id: u16
+    /// Unit / slave ID.
+    pub unit_id: u8
+    /// Decoded Modbus response PDU (including `Exception` responses).
+    pub pdu: ResponsePduView
+    /// Total ADU wire length in bytes.
+    pub frame_len: u64
+}
+
+/// Zero-allocation `CoilIter` over `WriteMultipleCoils` data in this `RequestView`.
+@inline(always)
+pub fn RequestView.coils(v: RequestView) -> CoilIter {
+    v.pdu.coils()
+}
+
+/// Zero-allocation `RegisterIter` over `WriteMultipleRegisters` / `ReadWriteMultipleRegisters` in this `RequestView`.
+@inline(always)
+pub fn RequestView.registers(v: RequestView) -> RegisterIter {
+    v.pdu.registers()
+}
+
+/// Zero-allocation `CoilIter` over `ReadCoils` / `ReadDiscreteInputs` data in this `ResponseView`.
+@inline(always)
+pub fn ResponseView.coils(v: ResponseView, count: u16) -> CoilIter {
+    v.pdu.coils(count)
+}
+
+/// Zero-allocation `RegisterIter` over `ReadHoldingRegisters` / `ReadInputRegisters` / `ReadWriteMultipleRegisters` in this `ResponseView`.
+@inline(always)
+pub fn ResponseView.registers(v: ResponseView) -> RegisterIter {
+    v.pdu.registers()
+}
+
+/// Read a 16-bit Little-Endian integer from `buf[at..at + 2]` (used for RTU CRC-16).
+@inline(always)
+priv fn load_u16_le(buf: [u8], at: u64) -> u16 {
+    buf[at].to_u16() | (buf[at + 1u64].to_u16() << 8u16)
+}
+
+// ---------------------------------------------------------------------------
+// Modbus TCP Parsers (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Parse and validate a Modbus TCP request frame (7-byte MBAP header + Request PDU).
+@inline
+pub fn parse_tcp_request(frame: [u8]) -> RequestView fails { ModbusError } {
+    let hdr: MbapHeader = MbapHeader.decode(frame)?
+    let total: u64 = hdr.total_frame_len()
+    if frame.len() < total {
+        fail .TruncatedFrame { needed: total, actual: frame.len() }
+    }
+    if frame.len() != total {
+        fail .FrameLengthMismatch { declared: total, actual: frame.len() }
+    }
+    let pdu: RequestPduView = parse_request_pdu(frame[MBAP_HEADER_LEN..total])?
+    RequestView {
+        proto: .Tcp,
+        tr_id: hdr.tr_id,
+        unit_id: hdr.unit_id,
+        pdu,
+        frame_len: total,
+    }
+}
+
+/// Parse and validate a Modbus TCP response frame (7-byte MBAP header + Response/Exception PDU).
+@inline
+pub fn parse_tcp_response(frame: [u8]) -> ResponseView fails { ModbusError } {
+    let hdr: MbapHeader = MbapHeader.decode(frame)?
+    let total: u64 = hdr.total_frame_len()
+    if frame.len() < total {
+        fail .TruncatedFrame { needed: total, actual: frame.len() }
+    }
+    if frame.len() != total {
+        fail .FrameLengthMismatch { declared: total, actual: frame.len() }
+    }
+    let pdu: ResponsePduView = parse_response_pdu(frame[MBAP_HEADER_LEN..total])?
+    ResponseView {
+        proto: .Tcp,
+        tr_id: hdr.tr_id,
+        unit_id: hdr.unit_id,
+        pdu,
+        frame_len: total,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modbus RTU Parsers (Zero-Alloc, verifying CRC-16/MODBUS LE)
+// ---------------------------------------------------------------------------
+
+/// Parse and validate a Modbus RTU request frame (`[unit_id, pdu..., crc_lo, crc_hi]`).
+/// Strictly verifies the trailing Little-Endian CRC-16/MODBUS before returning.
+@inline
+pub fn parse_rtu_request(frame: [u8]) -> RequestView fails { ModbusError } {
+    let n: u64 = frame.len()
+    if n < 4u64 {
+        fail .TruncatedFrame { needed: 4u64, actual: n }
+    }
+    if n > MAX_ADU_RTU_LEN {
+        fail .FrameTooLarge { size: n, max: MAX_ADU_RTU_LEN }
+    }
+    let payload_end: u64 = n - 2u64
+    let expected_crc: u16 = crc16_modbus(frame[0u64..payload_end])
+    let actual_crc: u16 = load_u16_le(frame, payload_end)
+    if expected_crc != actual_crc {
+        fail .CrcMismatch { expected: expected_crc, actual: actual_crc }
+    }
+    let unit_id: u8 = frame[0u64]
+    let pdu: RequestPduView = parse_request_pdu(frame[1u64..payload_end])?
+    RequestView {
+        proto: .Rtu,
+        tr_id: 0u16,
+        unit_id,
+        pdu,
+        frame_len: n,
+    }
+}
+
+/// Parse and validate a Modbus RTU response frame (`[unit_id, pdu..., crc_lo, crc_hi]`).
+/// Strictly verifies the trailing Little-Endian CRC-16/MODBUS before returning.
+@inline
+pub fn parse_rtu_response(frame: [u8]) -> ResponseView fails { ModbusError } {
+    let n: u64 = frame.len()
+    if n < 5u64 {
+        fail .TruncatedFrame { needed: 5u64, actual: n }
+    }
+    if n > MAX_ADU_RTU_LEN {
+        fail .FrameTooLarge { size: n, max: MAX_ADU_RTU_LEN }
+    }
+    let payload_end: u64 = n - 2u64
+    let expected_crc: u16 = crc16_modbus(frame[0u64..payload_end])
+    let actual_crc: u16 = load_u16_le(frame, payload_end)
+    if expected_crc != actual_crc {
+        fail .CrcMismatch { expected: expected_crc, actual: actual_crc }
+    }
+    let unit_id: u8 = frame[0u64]
+    let pdu: ResponsePduView = parse_response_pdu(frame[1u64..payload_end])?
+    ResponseView {
+        proto: .Rtu,
+        tr_id: 0u16,
+        unit_id,
+        pdu,
+        frame_len: n,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modbus ASCII Parsers (Zero-Alloc via caller scratch `[u8]`, verifying LRC + CRLF)
+// ---------------------------------------------------------------------------
+
+/// Parse and validate a Modbus ASCII request frame (`:` + uppercase hex + LRC + `\r\n`),
+/// decoding binary bytes into caller-provided `scratch` (at least 255 bytes recommended)
+/// with zero heap allocations.
+@inline
+pub fn parse_ascii_request(frame: [u8], mut scratch: [u8]) -> RequestView fails { ModbusError } {
+    let bin_len: u64 = decode_ascii_wire_into_slice(frame, mut scratch)?
+    if bin_len < 3u64 {
+        fail .TruncatedFrame { needed: 9u64, actual: frame.len() }
+    }
+    let payload_end: u64 = bin_len - 1u64
+    let expected_lrc: u8 = lrc_modbus(scratch[0u64..payload_end])
+    let actual_lrc: u8 = scratch[payload_end]
+    if expected_lrc != actual_lrc {
+        fail .LrcMismatch { expected: expected_lrc, actual: actual_lrc }
+    }
+    let unit_id: u8 = scratch[0u64]
+    let pdu: RequestPduView = parse_request_pdu(scratch[1u64..payload_end])?
+    RequestView {
+        proto: .Ascii,
+        tr_id: 0u16,
+        unit_id,
+        pdu,
+        frame_len: frame.len(),
+    }
+}
+
+/// Parse and validate a Modbus ASCII response frame (`:` + uppercase hex + LRC + `\r\n`),
+/// decoding binary bytes into caller-provided `scratch` (at least 255 bytes recommended)
+/// with zero heap allocations.
+@inline
+pub fn parse_ascii_response(frame: [u8], mut scratch: [u8]) -> ResponseView fails { ModbusError } {
+    let bin_len: u64 = decode_ascii_wire_into_slice(frame, mut scratch)?
+    if bin_len < 4u64 {
+        fail .TruncatedFrame { needed: 11u64, actual: frame.len() }
+    }
+    let payload_end: u64 = bin_len - 1u64
+    let expected_lrc: u8 = lrc_modbus(scratch[0u64..payload_end])
+    let actual_lrc: u8 = scratch[payload_end]
+    if expected_lrc != actual_lrc {
+        fail .LrcMismatch { expected: expected_lrc, actual: actual_lrc }
+    }
+    let unit_id: u8 = scratch[0u64]
+    let pdu: ResponsePduView = parse_response_pdu(scratch[1u64..payload_end])?
+    ResponseView {
+        proto: .Ascii,
+        tr_id: 0u16,
+        unit_id,
+        pdu,
+        frame_len: frame.len(),
+    }
+}
+
+/// Unified zero-allocation request parser dispatching on `proto`.
+/// For `.Ascii`, decoded binary bytes are written into caller-provided `scratch` (256+ bytes).
+@inline
+pub fn parse_request(
+    proto: ModbusProto,
+    frame: [u8],
+    mut scratch: [u8],
+) -> RequestView fails { ModbusError } {
+    match proto {
+        .Tcp => parse_tcp_request(frame)?,
+        .Rtu => parse_rtu_request(frame)?,
+        .Ascii => parse_ascii_request(frame, mut scratch)?,
+    }
+}
+
+/// Unified zero-allocation response parser dispatching on `proto`.
+/// For `.Ascii`, decoded binary bytes are written into caller-provided `scratch` (256+ bytes).
+@inline
+pub fn parse_response(
+    proto: ModbusProto,
+    frame: [u8],
+    mut scratch: [u8],
+) -> ResponseView fails { ModbusError } {
+    match proto {
+        .Tcp => parse_tcp_response(frame)?,
+        .Rtu => parse_rtu_response(frame)?,
+        .Ascii => parse_ascii_response(frame, mut scratch)?,
+    }
+}
+
+/// Verify that a parsed `ResponseView` matches an originating request (`proto`, `tr_id`, `unit_id`, `fc`).
+/// Fails with `ModbusError.ExceptionResponse` if the server returned an exception PDU.
+@inline
+pub fn verify_response_matches(
+    req_proto: ModbusProto,
+    req_tr_id: u16,
+    req_unit_id: u8,
+    req_fc: FunctionCode,
+    resp: ResponseView,
+) fails { ModbusError } {
+    if req_proto == .Tcp && resp.tr_id != req_tr_id {
+        fail .TransactionIdMismatch { expected: req_tr_id, actual: resp.tr_id }
+    }
+    if resp.unit_id != req_unit_id {
+        fail .UnitIdMismatch { expected: req_unit_id, actual: resp.unit_id }
+    }
+    match resp.pdu {
+        .Exception { function_code, code } => {
+            if function_code != req_fc.to_u8() {
+                fail .FunctionMismatch { expected: req_fc.to_u8(), actual: function_code | 0x80u8 }
+            }
+            fail .ExceptionResponse { function_code, exception: code }
+        },
+        _ => {
+            let actual: u8 = resp.pdu.raw_function_code()
+            if actual != req_fc.to_u8() {
+                fail .FunctionMismatch { expected: req_fc.to_u8(), actual }
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Frame Encoders (`*_into_slice`)
+// ---------------------------------------------------------------------------
+
+/// Encode a Modbus TCP request frame directly into `dst`. Returns total bytes written.
+@inline
+pub fn encode_tcp_request_into_slice(
+    tr_id: u16,
+    unit_id: u8,
+    pdu: RequestPduView,
+    mut dst: [u8],
+) -> u64 fails { ModbusError } {
+    let cap: u64 = dst.len()
+    if cap < MBAP_HEADER_LEN {
+        fail .BufferTooSmall { needed: MBAP_HEADER_LEN, available: cap }
+    }
+    let pdu_len: u64 = encode_request_pdu_into_slice(pdu, mut dst[MBAP_HEADER_LEN..cap])?
+    let hdr: MbapHeader = MbapHeader {
+        tr_id,
+        proto_id: MBAP_PROTOCOL_ID,
+        length: (pdu_len + 1u64).to_u16(),
+        unit_id,
+    }
+    let _ = hdr.encode_into_slice(mut dst)?
+    MBAP_HEADER_LEN + pdu_len
+}
+
+/// Encode a Modbus TCP response frame directly into `dst`. Returns total bytes written.
+@inline
+pub fn encode_tcp_response_into_slice(
+    tr_id: u16,
+    unit_id: u8,
+    pdu: ResponsePduView,
+    mut dst: [u8],
+) -> u64 fails { ModbusError } {
+    let cap: u64 = dst.len()
+    if cap < MBAP_HEADER_LEN {
+        fail .BufferTooSmall { needed: MBAP_HEADER_LEN, available: cap }
+    }
+    let pdu_len: u64 = encode_response_pdu_into_slice(pdu, mut dst[MBAP_HEADER_LEN..cap])?
+    let hdr: MbapHeader = MbapHeader {
+        tr_id,
+        proto_id: MBAP_PROTOCOL_ID,
+        length: (pdu_len + 1u64).to_u16(),
+        unit_id,
+    }
+    let _ = hdr.encode_into_slice(mut dst)?
+    MBAP_HEADER_LEN + pdu_len
+}
+
+/// Encode a Modbus RTU request frame (with Little-Endian CRC-16/MODBUS) directly into `dst`.
+@inline
+pub fn encode_rtu_request_into_slice(
+    unit_id: u8,
+    pdu: RequestPduView,
+    mut dst: [u8],
+) -> u64 fails { ModbusError } {
+    let cap: u64 = dst.len()
+    if cap < 4u64 {
+        fail .BufferTooSmall { needed: 4u64, available: cap }
+    }
+    dst[0u64] = unit_id
+    let pdu_len: u64 = encode_request_pdu_into_slice(pdu, mut dst[1u64..cap - 2u64])?
+    let payload_end: u64 = 1u64 + pdu_len
+    let total: u64 = payload_end + 2u64
+    if dst.len() < total {
+        fail .BufferTooSmall { needed: total, available: dst.len() }
+    }
+    let crc: u16 = crc16_modbus(dst[0u64..payload_end])
+    dst[payload_end] = (crc & 0x00FFu16).to_u8()
+    dst[payload_end + 1u64] = (crc >> 8u16).to_u8()
+    total
+}
+
+/// Encode a Modbus RTU response frame (with Little-Endian CRC-16/MODBUS) directly into `dst`.
+@inline
+pub fn encode_rtu_response_into_slice(
+    unit_id: u8,
+    pdu: ResponsePduView,
+    mut dst: [u8],
+) -> u64 fails { ModbusError } {
+    let cap: u64 = dst.len()
+    if cap < 5u64 {
+        fail .BufferTooSmall { needed: 5u64, available: cap }
+    }
+    dst[0u64] = unit_id
+    let pdu_len: u64 = encode_response_pdu_into_slice(pdu, mut dst[1u64..cap - 2u64])?
+    let payload_end: u64 = 1u64 + pdu_len
+    let total: u64 = payload_end + 2u64
+    if dst.len() < total {
+        fail .BufferTooSmall { needed: total, available: dst.len() }
+    }
+    let crc: u16 = crc16_modbus(dst[0u64..payload_end])
+    dst[payload_end] = (crc & 0x00FFu16).to_u8()
+    dst[payload_end + 1u64] = (crc >> 8u16).to_u8()
+    total
+}
+
+/// Encode a Modbus ASCII request frame (`:` + uppercase hex + LRC + `\r\n`) directly into `dst`
+/// with zero heap allocations.
+@inline
+pub fn encode_ascii_request_into_slice(
+    unit_id: u8,
+    pdu: RequestPduView,
+    mut dst: [u8],
+) -> u64 fails { ModbusError } {
+    let bin: [u8; 256] = [0u8; 256]
+    bin[0u64] = unit_id
+    let pdu_len: u64 = encode_request_pdu_into_slice(pdu, mut bin[1u64..255u64])?
+    encode_ascii_with_lrc_into_slice(bin[0u64..1u64 + pdu_len], mut dst)?
+}
+
+/// Encode a Modbus ASCII response frame (`:` + uppercase hex + LRC + `\r\n`) directly into `dst`
+/// with zero heap allocations.
+@inline
+pub fn encode_ascii_response_into_slice(
+    unit_id: u8,
+    pdu: ResponsePduView,
+    mut dst: [u8],
+) -> u64 fails { ModbusError } {
+    let bin: [u8; 256] = [0u8; 256]
+    bin[0u64] = unit_id
+    let pdu_len: u64 = encode_response_pdu_into_slice(pdu, mut bin[1u64..255u64])?
+    encode_ascii_with_lrc_into_slice(bin[0u64..1u64 + pdu_len], mut dst)?
+}
+
+/// Helper: encode an FC0F `WriteMultipleCoils` request directly from `[bool]` into `dst` (zero-alloc).
+@inline
+pub fn encode_write_coils_request_into_slice(
+    proto: ModbusProto,
+    tr_id: u16,
+    unit_id: u8,
+    start_addr: u16,
+    coils: [bool],
+    mut dst: [u8],
+) -> u64 fails { ModbusError } {
+    let n: u64 = coils.len()
+    if n == 0u64 || n > MAX_WRITE_COILS.to_u64() {
+        fail .InvalidQuantity { quantity: n.to_u16(), max: MAX_WRITE_COILS }
+    }
+    let packed: [u8; 246] = [0u8; 246]
+    let bc: u64 = pack_coils_into_slice(coils, mut packed)?
+    encode_request_into_slice(
+        proto,
+        tr_id,
+        unit_id,
+        .WriteMultipleCoils { start_addr, quantity: n.to_u16(), data: packed[0u64..bc] },
+        mut dst,
+    )?
+}
+
+/// Helper: encode an FC10 `WriteMultipleRegisters` request directly from `[u16]` into `dst` (zero-alloc).
+@inline
+pub fn encode_write_registers_request_into_slice(
+    proto: ModbusProto,
+    tr_id: u16,
+    unit_id: u8,
+    start_addr: u16,
+    regs: [u16],
+    mut dst: [u8],
+) -> u64 fails { ModbusError } {
+    let n: u64 = regs.len()
+    if n == 0u64 || n > MAX_WRITE_REGISTERS.to_u64() {
+        fail .InvalidQuantity { quantity: n.to_u16(), max: MAX_WRITE_REGISTERS }
+    }
+    let packed: [u8; 246] = [0u8; 246]
+    let bc: u64 = pack_registers_into_slice(regs, mut packed)?
+    encode_request_into_slice(
+        proto,
+        tr_id,
+        unit_id,
+        .WriteMultipleRegisters { start_addr, quantity: n.to_u16(), data: packed[0u64..bc] },
+        mut dst,
+    )?
+}
+
+/// Unified zero-allocation request encoder dispatching on `proto`.
+@inline
+pub fn encode_request_into_slice(
+    proto: ModbusProto,
+    tr_id: u16,
+    unit_id: u8,
+    pdu: RequestPduView,
+    mut dst: [u8],
+) -> u64 fails { ModbusError } {
+    match proto {
+        .Tcp => encode_tcp_request_into_slice(tr_id, unit_id, pdu, mut dst)?,
+        .Rtu => encode_rtu_request_into_slice(unit_id, pdu, mut dst)?,
+        .Ascii => encode_ascii_request_into_slice(unit_id, pdu, mut dst)?,
+    }
+}
+
+/// Unified zero-allocation response encoder dispatching on `proto`.
+@inline
+pub fn encode_response_into_slice(
+    proto: ModbusProto,
+    tr_id: u16,
+    unit_id: u8,
+    pdu: ResponsePduView,
+    mut dst: [u8],
+) -> u64 fails { ModbusError } {
+    match proto {
+        .Tcp => encode_tcp_response_into_slice(tr_id, unit_id, pdu, mut dst)?,
+        .Rtu => encode_rtu_response_into_slice(unit_id, pdu, mut dst)?,
+        .Ascii => encode_ascii_response_into_slice(unit_id, pdu, mut dst)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned `std.bytes.Bytes` Convenience Encoders
+// ---------------------------------------------------------------------------
+
+/// Encode a Modbus TCP request frame into an owned `std.bytes.Bytes` buffer.
+pub fn encode_tcp_request(tr_id: u16, unit_id: u8, pdu: RequestPduView) -> std.bytes.Bytes fails { ModbusError } {
+    let tmp: [u8; 260] = [0u8; 260]
+    let n: u64 = encode_tcp_request_into_slice(tr_id, unit_id, pdu, mut tmp)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(tmp[0u64..n])
+    out
+}
+
+/// Encode a Modbus TCP response frame into an owned `std.bytes.Bytes` buffer.
+pub fn encode_tcp_response(tr_id: u16, unit_id: u8, pdu: ResponsePduView) -> std.bytes.Bytes fails { ModbusError } {
+    let tmp: [u8; 260] = [0u8; 260]
+    let n: u64 = encode_tcp_response_into_slice(tr_id, unit_id, pdu, mut tmp)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(tmp[0u64..n])
+    out
+}
+
+/// Encode a Modbus RTU request frame into an owned `std.bytes.Bytes` buffer.
+pub fn encode_rtu_request(unit_id: u8, pdu: RequestPduView) -> std.bytes.Bytes fails { ModbusError } {
+    let tmp: [u8; 256] = [0u8; 256]
+    let n: u64 = encode_rtu_request_into_slice(unit_id, pdu, mut tmp)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(tmp[0u64..n])
+    out
+}
+
+/// Encode a Modbus RTU response frame into an owned `std.bytes.Bytes` buffer.
+pub fn encode_rtu_response(unit_id: u8, pdu: ResponsePduView) -> std.bytes.Bytes fails { ModbusError } {
+    let tmp: [u8; 256] = [0u8; 256]
+    let n: u64 = encode_rtu_response_into_slice(unit_id, pdu, mut tmp)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(tmp[0u64..n])
+    out
+}
+
+/// Encode a Modbus ASCII request frame into an owned `std.bytes.Bytes` buffer.
+pub fn encode_ascii_request(unit_id: u8, pdu: RequestPduView) -> std.bytes.Bytes fails { ModbusError } {
+    let tmp: [u8; 516] = [0u8; 516]
+    let n: u64 = encode_ascii_request_into_slice(unit_id, pdu, mut tmp)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(tmp[0u64..n])
+    out
+}
+
+/// Encode a Modbus ASCII response frame into an owned `std.bytes.Bytes` buffer.
+pub fn encode_ascii_response(unit_id: u8, pdu: ResponsePduView) -> std.bytes.Bytes fails { ModbusError } {
+    let tmp: [u8; 516] = [0u8; 516]
+    let n: u64 = encode_ascii_response_into_slice(unit_id, pdu, mut tmp)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(tmp[0u64..n])
+    out
+}
+
+/// Encode a request for any `ModbusProto` into an owned `std.bytes.Bytes` buffer.
+pub fn encode_request(
+    proto: ModbusProto,
+    tr_id: u16,
+    unit_id: u8,
+    pdu: RequestPduView,
+) -> std.bytes.Bytes fails { ModbusError } {
+    match proto {
+        .Tcp => encode_tcp_request(tr_id, unit_id, pdu)?,
+        .Rtu => encode_rtu_request(unit_id, pdu)?,
+        .Ascii => encode_ascii_request(unit_id, pdu)?,
+    }
+}
+
+/// Encode a response for any `ModbusProto` into an owned `std.bytes.Bytes` buffer.
+pub fn encode_response(
+    proto: ModbusProto,
+    tr_id: u16,
+    unit_id: u8,
+    pdu: ResponsePduView,
+) -> std.bytes.Bytes fails { ModbusError } {
+    match proto {
+        .Tcp => encode_tcp_response(tr_id, unit_id, pdu)?,
+        .Rtu => encode_rtu_response(unit_id, pdu)?,
+        .Ascii => encode_ascii_response(unit_id, pdu)?,
+    }
+}
