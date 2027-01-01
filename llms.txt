@@ -1,0 +1,26 @@
+# modbus-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc industrial SCADA Modbus TCP (MBAP), RTU (CRC-16/MODBUS 0xA001) & ASCII (LRC) wire codec, FC01-FC17, Exceptions & stack-backed server context
+
+- Version: v0.1.0
+- Package name: modbus_wire
+- Install: `blood pkg add github:Blood-Libs/modbus-wire@v0.1.0 --name modbus_wire`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/modbus-wire
+- Docs: https://blood-libs.github.io/modbus-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.400 ms vs Rust 0.863 ms (2.16x Rust/Blood)
+- WASM32: Blood 0.441 ms vs Rust 0.955 ms
+- Native ELF: Blood 152.0 KiB vs Rust 310.3 KiB (-51%)
+- Peak RSS: Blood 1908 KiB vs Rust 2224 KiB (-14%)
+
+## Modules (5 source files, 4583 LOC, 44 pub fn)
+- `checksum.blood` (426 LOC, 9 pub fn, 0 pub types)
+- `context.blood` (938 LOC, 1 pub fn, 3 pub types)
+- `error.blood` (133 LOC, 0 pub fn, 2 pub types)
+- `frame.blood` (588 LOC, 27 pub fn, 2 pub types)
+- `pdu.blood` (1095 LOC, 7 pub fn, 22 pub types)
